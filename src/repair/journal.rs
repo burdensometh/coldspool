@@ -1,0 +1,137 @@
+use crate::{
+    Asset, Error, Id, Result, Tier,
+    volume::{Location, ReadTicket},
+    wire,
+};
+use std::{fmt::Write, path::Path};
+
+const PLAN: &str = "COLD-SPOOL-REPAIR-PLAN-V1";
+const RECEIPT: &str = "COLD-SPOOL-REPAIR-RECEIPT-V1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub operation: Id,
+    pub source: ReadTicket,
+    pub destination: ReadTicket,
+    pub tier: Tier,
+}
+
+pub(super) struct Plan {
+    pub(super) operation: Id,
+    pub(super) source: ReadTicket,
+    pub(super) destination: Id,
+    pub(super) tier: Tier,
+    pub(super) archived_at: u64,
+}
+
+pub(super) fn save_plan(path: &Path, item: &Plan) -> Result<()> {
+    let mut body = format!(
+        "{}\t{}\t{}\t{}\n",
+        item.operation, item.tier, item.destination, item.archived_at
+    );
+    write_ticket(&mut body, &item.source);
+    wire::store(path, PLAN, &body)
+}
+
+pub(super) fn load_plan(path: &Path) -> Result<Option<Plan>> {
+    let Some(rows) = optional_rows(path, PLAN)? else {
+        return Ok(None);
+    };
+    let [identity, source] = rows.as_slice() else {
+        return Err(Error::Corrupt("repair plan must contain one source".into()));
+    };
+    let [operation, tier, destination, archived_at] = wire::fields(identity)?;
+    Ok(Some(Plan {
+        operation: wire::parsed(operation, "repair operation")?,
+        source: read_ticket(source)?,
+        destination: wire::parsed(destination, "repair destination")?,
+        tier: wire::parsed(tier, "repair archive tier")?,
+        archived_at: wire::number(archived_at, "source archive timestamp")?,
+    }))
+}
+
+pub(super) fn save_receipt(path: &Path, item: &Receipt) -> Result<()> {
+    let mut body = format!("{}\t{}\n", item.operation, item.tier);
+    write_ticket(&mut body, &item.source);
+    write_ticket(&mut body, &item.destination);
+    wire::store(path, RECEIPT, &body)
+}
+
+pub(super) fn load_receipt(path: &Path) -> Result<Option<Receipt>> {
+    let Some(rows) = optional_rows(path, RECEIPT)? else {
+        return Ok(None);
+    };
+    let [identity, source, destination] = rows.as_slice() else {
+        return Err(Error::Corrupt(
+            "repair receipt must contain both source and destination".into(),
+        ));
+    };
+    let [operation, tier] = wire::fields(identity)?;
+    let source = read_ticket(source)?;
+    let destination = read_ticket(destination)?;
+    if source.asset != destination.asset
+        || source.digest != destination.digest
+        || source.length != destination.length
+        || source.location.volume == destination.location.volume
+    {
+        return Err(Error::Corrupt(
+            "repair receipt does not match source and destination".into(),
+        ));
+    }
+    Ok(Some(Receipt {
+        operation: wire::parsed(operation, "repair operation")?,
+        source,
+        destination,
+        tier: wire::parsed(tier, "repair archive tier")?,
+    }))
+}
+
+fn optional_rows(path: &Path, header: &str) -> Result<Option<Vec<String>>> {
+    match wire::rows(path, header) {
+        Ok(rows) => Ok(Some(rows)),
+        Err(error) if error.is_missing_file() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_ticket(body: &mut String, ticket: &ReadTicket) {
+    let location = &ticket.location;
+    writeln!(
+        body,
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        ticket.asset.key,
+        ticket.asset.generation,
+        location.volume,
+        location.offset,
+        location.end,
+        ticket.length,
+        ticket.digest,
+    )
+    .expect("string write");
+}
+
+fn read_ticket(row: &str) -> Result<ReadTicket> {
+    let [key, generation, volume, offset, end, length, digest] = wire::fields(row)?;
+    let asset = Asset::new(
+        wire::parsed(key, "repair object")?,
+        wire::number(generation, "repair generation")?,
+    )
+    .map_err(|error| Error::Corrupt(error.to_string()))?;
+    let location = Location::new(
+        wire::parsed(volume, "repair volume")?,
+        wire::number(offset, "repair offset")?,
+        wire::number(end, "repair end")?,
+    )?;
+    let length = wire::number(length, "repair payload length")?;
+    if length >= location.span() || length > crate::volume::MAX_PAYLOAD {
+        return Err(Error::Corrupt(
+            "repair payload length is outside extent".into(),
+        ));
+    }
+    Ok(ReadTicket {
+        asset,
+        location,
+        length,
+        digest: wire::parsed(digest, "repair digest")?,
+    })
+}

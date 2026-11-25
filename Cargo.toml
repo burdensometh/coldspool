@@ -1,0 +1,9 @@
+[package]
+name = "coldspool"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Sequential archive media and deferred object retrieval"
+
+[profile.release]
+lto = "thin"
