@@ -14,6 +14,6 @@ mod sha256;
 mod wire;
 
 pub use config::{Config, Spool};
-pub use error::{Error, Result};
+pub use error::{Error, Result, StaleInput};
 pub use fault::{Fault, Stop};
 pub use identity::{Asset, Digest, Id, Tier};

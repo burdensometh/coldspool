@@ -1,9 +1,13 @@
 mod output;
 mod parse;
 
-use coldspool::{Asset, Config, Error, Fault, Id, Result, Spool, Tier, ingest::Input};
+use coldspool::{
+    Asset, Config, Error, Fault, Id, Result, Spool, Tier,
+    ingest::{Expect, Input},
+};
 use parse::Arguments;
 use std::{
+    collections::BTreeMap,
     env,
     path::{Path, PathBuf},
 };
@@ -19,7 +23,8 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   volume inspect ID
   volume seal ID
   volume roll CURRENT NEXT [--capacity BYTES]
-  archive VOLUME BATCH [--tier rush|standard|bulk] [--at EPOCH] KEY=FILE ...
+  archive VOLUME BATCH [--tier rush|standard|bulk] [--at EPOCH]
+      [--expect KEY=GENERATION]... [--expect-absent KEY]... KEY=FILE ...
   archive-receipt VOLUME BATCH
   catalog list
   catalog get KEY
@@ -48,6 +53,9 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
 
 --root defaults to ./spool. Deliveries appear in ROOT/delivered/DESTINATION.bin.
 --stop requests a single controlled exit at a supported durable boundary.
+--expect KEY=GENERATION asserts the object's newest confirmed generation;
+--expect-absent KEY asserts the object has none. Any mismatch rejects the
+whole batch without touching the volume.
 ";
 
 pub(crate) fn run() -> Result<i32> {
@@ -186,6 +194,7 @@ fn archive_ids(args: &mut Arguments) -> Result<(Id, Id)> {
 fn archive(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
     let tier: Tier = args.option("--tier")?.unwrap_or_default();
     let epoch = args.option("--at")?;
+    let expect = expectations(&mut args)?;
     let (volume, batch) = archive_ids(&mut args)?;
     let mut inputs = Vec::new();
     let mut remaining = spool.config().max_batch_bytes;
@@ -220,10 +229,30 @@ fn archive(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
             .ok_or_else(|| Error::Invalid("archive batch exceeds configured input limit".into()))?;
         inputs.push(input);
     }
-    let receipt = if let Some(epoch) = epoch {
-        spool.archive_batch_at(&volume, &batch, &inputs, epoch, fault)?
+    let result = if let Some(epoch) = epoch {
+        spool.archive_batch_expecting_at(&volume, &batch, &inputs, &expect, epoch, fault)
     } else {
-        spool.archive_batch(&volume, &batch, &inputs, fault)?
+        spool.archive_batch_expecting(&volume, &batch, &inputs, &expect, fault)
+    };
+    let receipt = match result {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            if let Error::Stale { conflicts } = &error {
+                for conflict in conflicts {
+                    println!(
+                        "stale\t{}\texpected={}\tactual={}",
+                        conflict.key,
+                        conflict
+                            .expected
+                            .map_or_else(|| "absent".to_owned(), |g| g.to_string()),
+                        conflict
+                            .actual
+                            .map_or_else(|| "absent".to_owned(), |g| g.to_string()),
+                    );
+                }
+            }
+            return Err(error);
+        }
     };
     println!(
         "archive\t{}\t{}\talready_committed={}\trecords={}\tmedia_syncs={}\tmetadata_updates={}\tbytes_written={}",
@@ -239,6 +268,40 @@ fn archive(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
         output::record(record);
     }
     Ok(())
+}
+
+fn expectations(args: &mut Arguments) -> Result<BTreeMap<Id, Expect>> {
+    let mut expect = BTreeMap::new();
+    for declaration in args.options("--expect")? {
+        let (key, generation) = declaration.split_once('=').ok_or_else(|| {
+            Error::Invalid(format!(
+                "expected KEY=GENERATION for --expect, got {declaration:?}"
+            ))
+        })?;
+        let key: Id = key
+            .parse()
+            .map_err(|error| Error::Invalid(format!("expectation key {key:?}: {error}")))?;
+        let generation: u64 = generation.parse().map_err(|_| {
+            Error::Invalid(format!("expected a generation number, got {generation:?}"))
+        })?;
+        if generation == 0 {
+            return Err(Error::Invalid(
+                "expected generation must be nonzero; use --expect-absent for new objects".into(),
+            ));
+        }
+        if expect.insert(key, Expect::Generation(generation)).is_some() {
+            return Err(Error::Invalid("repeated expectation for an object".into()));
+        }
+    }
+    for declaration in args.options("--expect-absent")? {
+        let key: Id = declaration
+            .parse()
+            .map_err(|error| Error::Invalid(format!("expectation key {declaration:?}: {error}")))?;
+        if expect.insert(key, Expect::Absent).is_some() {
+            return Err(Error::Invalid("repeated expectation for an object".into()));
+        }
+    }
+    Ok(expect)
 }
 
 fn catalog(spool: &Spool, mut args: Arguments) -> Result<()> {

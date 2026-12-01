@@ -35,3 +35,5 @@ A snapshot has an exact `COLD-SPOOL-…-V1` header line, tab-delimited rows with
 | `repair/OP.receipt.v1` | Operation ID and tier on the first row, followed by source and destination ticket rows |
 
 Extent fields are start and exclusive end. A ticket comprises key, generation, volume, extent, length and digest. Text state uses lowercase tier names. Missing empty catalog and queue snapshots represent an archive with no such entries yet. In `scripts/v1-roundtrip.sh`, the native writer creates a sealed volume, rolls the active writer, stops with an uncommitted tail on the next volume, and leaves unfinished retrievals. The script copies that state and reopens the copy using fresh native processes.
+
+Archive batches may declare per-object expectations about the previous generation. Expectations are evaluated against confirmed generations only — sealed catalog versions and records committed to the active writer's watermark — and are persisted nowhere: a repeated batch re-derives each object's original condition from its committed record generation, which is always one past the declared previous generation (or absent when the generation is 1).

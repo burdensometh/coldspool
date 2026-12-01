@@ -31,9 +31,18 @@ coldspool --root /tmp/archive retrieve audit req-1
 
 Delivery is at `/tmp/archive/delivered/out-1.bin`. A later generation leaves existing request tickets pinned. By default a new request uses the object's latest sealed generation and its archive tier. Priority is rush, standard, then bulk. Within a tier, volumes are grouped by the earliest queued member and each volume's reads are sorted by media offset. Each batch starts a fresh drive session. Trace events show each data seek and successful physical read, including reads whose payload checksum then failed. Index bytes read when mounting are reported separately. Retention dates are advisory and use the archive timestamp with v1 tier durations of 30, 90 and 365 days, respectively.
 
+## Guarded replacement archives
+
+Two upstreams can hold replacements derived from the same old version. `archive --expect KEY=GENERATION` and `--expect-absent KEY` declare the previous generation each object in the batch builds on, so stale input is never committed as a new version. The previous generation counts every confirmed generation — sealed catalog versions and records already committed to the active writer's watermark — but never an unconfirmed tail. An absent expectation holds only while the object truly has no confirmed generation. A single mismatch rejects the whole batch, reports each stale object with its actual generation, and leaves the volume watermark, the tail and every other object's generation untouched. Repeating a committed batch with the same content and the same expectations returns its original receipt; changed content or changed expectations are refused.
+
+```sh
+coldspool --root /tmp/archive archive A batch-2 --expect report=1 report=./report-v2.bin
+coldspool --root /tmp/archive archive A batch-3 --expect-absent notes notes=./notes.bin
+```
+
 ## Recovery and bounded effects
 
-- An archive batch is confined to the current writer. Repeating its identifier on that volume with the same inputs recovers the committed receipt. Opening the next writer requires publishing all sealed records on the previous writer. Have `volume roll A B` seal A and activate B.
+- An archive batch is confined to the current writer. Repeating its identifier on that volume with the same inputs and expectations recovers the committed receipt. Opening the next writer requires publishing all sealed records on the previous writer. Have `volume roll A B` seal A and activate B.
 - `repair inventory` reports unpublished frames, physical tails, and unfinished requests and repairs. `repair trim V` explicitly discards bytes past the watermark on an open volume. Retry `volume seal V` after an interrupted catalog publication.
 - `repair audit` correlates sealed placements and the persisted queue, staging and delivery state after a reopen. It reports recoverable boundaries separately from inconsistent state. Use `repair verify V` to read a volume's payloads.
 - `retrieve run` stages accepted requests. `retrieve deliver` uses the staged request's reserved destination and refuses files that already exist without a matching delivery intent. `retrieve retry` requeues a media failure with its original ticket. Terminal request staging may be reclaimed while retaining receipts.

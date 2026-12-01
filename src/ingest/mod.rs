@@ -13,6 +13,41 @@ pub struct Input {
     pub bytes: Vec<u8>,
 }
 
+/// The previous generation an object is expected to build on.
+///
+/// "Previous" counts every confirmed generation: sealed catalog versions and
+/// records already committed to the active writer's watermark. An unconfirmed
+/// tail never counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expect {
+    /// The object must have no confirmed generation yet.
+    Absent,
+    /// The object's newest confirmed generation must be exactly this one.
+    Generation(u64),
+}
+
+impl Expect {
+    fn generation(self) -> Option<u64> {
+        match self {
+            Self::Absent => None,
+            Self::Generation(generation) => Some(generation),
+        }
+    }
+}
+
+/// Whether a committed record is consistent with a declared expectation.
+/// The record's generation is always one past the previous generation the
+/// expectation referred to, so the original condition can be rechecked
+/// without persisting it.
+fn expectation_satisfied(expectation: Expect, record: &Record) -> bool {
+    match expectation {
+        Expect::Absent => record.asset.generation == 1,
+        Expect::Generation(previous) => previous
+            .checked_add(1)
+            .is_some_and(|generation| generation == record.asset.generation),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BatchReceipt {
     pub batch: Id,
@@ -117,7 +152,43 @@ impl Spool {
         archived_at: u64,
         fault: Fault,
     ) -> Result<BatchReceipt> {
+        self.archive_batch_expecting_at(volume, batch, input, &BTreeMap::new(), archived_at, fault)
+    }
+
+    /// Archive a batch, requiring each declared expectation in `expect` to match
+    /// the object's newest confirmed generation before anything is written.
+    ///
+    /// A single mismatch rejects the whole batch with [`Error::Stale`]; the
+    /// volume watermark, any unconfirmed tail and every other object's
+    /// generation are left untouched. Repeating an already committed batch
+    /// identifier returns its original receipt only when both the content and
+    /// the declared expectations agree with what was committed.
+    pub fn archive_batch_expecting(
+        &self,
+        volume: &Id,
+        batch: &Id,
+        input: &[Input],
+        expect: &BTreeMap<Id, Expect>,
+        fault: Fault,
+    ) -> Result<BatchReceipt> {
+        let archived_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Invalid("system clock is before the Unix epoch".into()))?
+            .as_secs();
+        self.archive_batch_expecting_at(volume, batch, input, expect, archived_at, fault)
+    }
+
+    pub fn archive_batch_expecting_at(
+        &self,
+        volume: &Id,
+        batch: &Id,
+        input: &[Input],
+        expect: &BTreeMap<Id, Expect>,
+        archived_at: u64,
+        fault: Fault,
+    ) -> Result<BatchReceipt> {
         let prepared = self.prepare_batch(input)?;
+        self.prepare_expectations(input, expect)?;
         let prior = self.media().records(volume)?;
         let committed: Vec<_> = prior
             .iter()
@@ -138,6 +209,15 @@ impl Spool {
             {
                 return Err(Error::Conflict(format!(
                     "archive batch {volume}/{batch} already committed with different inputs"
+                )));
+            }
+            if committed.iter().any(|record| {
+                expect
+                    .get(&record.asset.key)
+                    .is_some_and(|expectation| !expectation_satisfied(*expectation, record))
+            }) {
+                return Err(Error::Conflict(format!(
+                    "archive batch {volume}/{batch} already committed with different expectations"
                 )));
             }
             return Ok(BatchReceipt {
@@ -164,15 +244,36 @@ impl Spool {
             let version = highest.entry(&record.asset.key).or_insert(0u64);
             *version = (*version).max(record.asset.generation);
         }
+        let confirmed = |key: &Id| -> Option<u64> {
+            let newest = catalog
+                .last_generation(key)
+                .max(*highest.get(key).unwrap_or(&0));
+            (newest != 0).then_some(newest)
+        };
+        let conflicts: Vec<_> = input
+            .iter()
+            .filter_map(|item| {
+                let expectation = expect.get(&item.key)?;
+                let actual = confirmed(&item.key);
+                (actual != expectation.generation()).then(|| crate::StaleInput {
+                    key: item.key.clone(),
+                    expected: expectation.generation(),
+                    actual,
+                })
+            })
+            .collect();
+        if !conflicts.is_empty() {
+            return Err(Error::Stale { conflicts });
+        }
         let pending = prepared
             .into_iter()
             .map(|(item, digest)| {
-                let previous = catalog
-                    .last_generation(&item.key)
-                    .max(*highest.get(&item.key).unwrap_or(&0));
-                let generation = previous.checked_add(1).ok_or_else(|| {
-                    Error::Conflict(format!("generation space exhausted for {}", item.key))
-                })?;
+                let generation = confirmed(&item.key)
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        Error::Conflict(format!("generation space exhausted for {}", item.key))
+                    })?;
                 Ok(NewRecord {
                     kind: RecordKind::Archive,
                     asset: Asset::new(item.key.clone(), generation)?,
@@ -192,6 +293,22 @@ impl Spool {
             writes,
             already_committed: false,
         })
+    }
+
+    fn prepare_expectations(&self, input: &[Input], expect: &BTreeMap<Id, Expect>) -> Result<()> {
+        for (key, expectation) in expect {
+            if !input.iter().any(|item| item.key == *key) {
+                return Err(Error::Invalid(format!(
+                    "expectation for {key} has no matching object in the archive batch"
+                )));
+            }
+            if matches!(expectation, Expect::Generation(0)) {
+                return Err(Error::Invalid(format!(
+                    "expected generation for {key} must be nonzero"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn prepare_batch<'a>(&self, input: &'a [Input]) -> Result<Vec<(&'a Input, Digest)>> {

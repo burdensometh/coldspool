@@ -1,10 +1,11 @@
 use coldspool::{
-    Asset, Config, Digest, Error, Fault, Id, Spool, Stop, Tier,
-    ingest::Input,
+    Asset, Config, Digest, Error, Fault, Id, Spool, StaleInput, Stop, Tier,
+    ingest::{Expect, Input},
     retrieve::State,
     volume::{Drive, Layout, VolumeState},
 };
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{Seek, SeekFrom, Write},
     path::PathBuf,
@@ -67,6 +68,23 @@ fn append(spool: &Spool, volume: &Id, batch: &str, input: &[Input]) {
     spool
         .archive_batch_at(volume, &id(batch), input, 10, normal())
         .unwrap();
+}
+
+fn expect(pairs: &[(&str, Expect)]) -> BTreeMap<Id, Expect> {
+    pairs
+        .iter()
+        .map(|(key, expectation)| (id(key), *expectation))
+        .collect()
+}
+
+fn guarded(
+    spool: &Spool,
+    volume: &Id,
+    batch: &str,
+    input: &[Input],
+    expect: &BTreeMap<Id, Expect>,
+) -> coldspool::Result<coldspool::ingest::BatchReceipt> {
+    spool.archive_batch_expecting_at(volume, &id(batch), input, expect, 10, normal())
 }
 
 fn sealed(spool: &Spool, input: &[Input]) -> Id {
@@ -505,4 +523,345 @@ fn competing_open_is_rejected_until_lock_holder_exits() {
     assert!(matches!(Spool::open(&root.0), Err(Error::Busy)));
     drop(spool);
     assert!(Spool::open(&root.0).is_ok());
+}
+
+#[test]
+fn stale_expectations_reject_the_whole_batch_without_touching_the_volume() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(
+        &spool,
+        &volume,
+        "one",
+        &[input("a", b"old"), input("b", b"adjacent")],
+    );
+    let watermark = spool.media().info(&volume).unwrap().watermark;
+
+    // "a" is at confirmed generation 1, not 2; "b" alone would pass.
+    let result = guarded(
+        &spool,
+        &volume,
+        "two",
+        &[input("a", b"new"), input("b", b"newer")],
+        &expect(&[("a", Expect::Generation(2)), ("b", Expect::Generation(1))]),
+    );
+    let Err(Error::Stale { conflicts }) = result else {
+        panic!("expected a stale-input rejection, got {result:?}");
+    };
+    assert_eq!(
+        conflicts,
+        [StaleInput {
+            key: id("a"),
+            expected: Some(2),
+            actual: Some(1),
+        }]
+    );
+    // Nothing changed: watermark, tail and both objects' generations are intact.
+    let info = spool.media().info(&volume).unwrap();
+    assert_eq!(info.watermark, watermark);
+    assert_eq!(info.extra_bytes(), 0);
+    assert!(spool.archive_receipt(&volume, &id("two")).is_err());
+    assert_eq!(
+        spool.media().records(&volume).unwrap()[1].asset,
+        Asset::new(id("b"), 1).unwrap()
+    );
+    // The passing object can still be written on its own afterwards.
+    let receipt = guarded(
+        &spool,
+        &volume,
+        "three",
+        &[input("b", b"newer")],
+        &expect(&[("b", Expect::Generation(1))]),
+    )
+    .unwrap();
+    assert_eq!(receipt.records[0].asset.generation, 2);
+}
+
+#[test]
+fn expectations_see_confirmed_but_unsealed_generations() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(&spool, &volume, "one", &[input("a", b"one")]);
+    // Generation 1 of "a" is committed to the watermark but not yet sealed.
+    assert!(spool.catalog().unwrap().latest(&id("a")).is_err());
+    let receipt = guarded(
+        &spool,
+        &volume,
+        "two",
+        &[input("a", b"two")],
+        &expect(&[("a", Expect::Generation(1))]),
+    )
+    .unwrap();
+    assert_eq!(receipt.records[0].asset.generation, 2);
+    // A second upstream still building on generation 1 is now stale.
+    let result = guarded(
+        &spool,
+        &volume,
+        "three",
+        &[input("a", b"three")],
+        &expect(&[("a", Expect::Generation(1))]),
+    );
+    let Err(Error::Stale { conflicts }) = result else {
+        panic!("expected a stale-input rejection, got {result:?}");
+    };
+    assert_eq!(conflicts[0].actual, Some(2));
+    assert!(spool.archive_receipt(&volume, &id("three")).is_err());
+}
+
+#[test]
+fn an_absent_expectation_requires_no_confirmed_generation() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(&spool, &volume, "one", &[input("a", b"one")]);
+
+    // A brand-new object may be declared absent.
+    let receipt = guarded(
+        &spool,
+        &volume,
+        "two",
+        &[input("b", b"new")],
+        &expect(&[("b", Expect::Absent)]),
+    )
+    .unwrap();
+    assert_eq!(receipt.records[0].asset.generation, 1);
+
+    // An object with a confirmed generation cannot be written as absent.
+    let result = guarded(
+        &spool,
+        &volume,
+        "three",
+        &[input("a", b"replacement")],
+        &expect(&[("a", Expect::Absent)]),
+    );
+    let Err(Error::Stale { conflicts }) = result else {
+        panic!("expected a stale-input rejection, got {result:?}");
+    };
+    assert_eq!(
+        conflicts,
+        [StaleInput {
+            key: id("a"),
+            expected: None,
+            actual: Some(1),
+        }]
+    );
+
+    // Sealing does not make the object absent again, and the correct
+    // expectation works from the next writer.
+    spool.seal_archive(&volume, normal()).unwrap();
+    let second = writer(&spool, "second", None);
+    assert!(matches!(
+        guarded(
+            &spool,
+            &second,
+            "four",
+            &[input("a", b"replacement")],
+            &expect(&[("a", Expect::Absent)]),
+        ),
+        Err(Error::Stale { .. })
+    ));
+    let receipt = guarded(
+        &spool,
+        &second,
+        "five",
+        &[input("a", b"replacement")],
+        &expect(&[("a", Expect::Generation(1))]),
+    )
+    .unwrap();
+    assert_eq!(receipt.records[0].asset.generation, 2);
+}
+
+#[test]
+fn an_unconfirmed_tail_is_not_a_previous_generation() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(&spool, &volume, "one", &[input("a", b"one")]);
+    // An interrupted append leaves an unconfirmed tail frame for "b".
+    assert!(matches!(
+        spool.archive_batch(
+            &volume,
+            &id("lost"),
+            &[input("b", b"tail")],
+            fault(Stop::AppendBody)
+        ),
+        Err(Error::Interrupted(Stop::AppendBody))
+    ));
+    // The tail does not count as a confirmed generation, so "b" is still
+    // absent; the write is blocked by the untrimmed tail, not by staleness.
+    assert!(matches!(
+        guarded(
+            &spool,
+            &volume,
+            "two",
+            &[input("b", b"real")],
+            &expect(&[("b", Expect::Absent)]),
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert!(spool.trim_volume(&volume).unwrap() > 0);
+    let receipt = guarded(
+        &spool,
+        &volume,
+        "two",
+        &[input("b", b"real")],
+        &expect(&[("b", Expect::Absent)]),
+    )
+    .unwrap();
+    assert_eq!(receipt.records[0].asset.generation, 1);
+}
+
+#[test]
+fn a_committed_batch_replays_only_with_its_original_conditions() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(&spool, &volume, "one", &[input("a", b"one")]);
+    let conditions = expect(&[("a", Expect::Generation(1))]);
+    let receipt = guarded(&spool, &volume, "two", &[input("a", b"two")], &conditions).unwrap();
+    assert_eq!(receipt.records[0].asset.generation, 2);
+
+    // Same content and same conditions recover the original receipt.
+    let replay = guarded(&spool, &volume, "two", &[input("a", b"two")], &conditions).unwrap();
+    assert!(replay.already_committed);
+    assert_eq!(replay.records, receipt.records);
+
+    // Changed conditions are rejected.
+    for changed in [
+        expect(&[("a", Expect::Generation(2))]),
+        expect(&[("a", Expect::Absent)]),
+    ] {
+        assert!(matches!(
+            guarded(&spool, &volume, "two", &[input("a", b"two")], &changed),
+            Err(Error::Conflict(_))
+        ));
+    }
+    // Changed content is rejected.
+    assert!(matches!(
+        guarded(
+            &spool,
+            &volume,
+            "two",
+            &[input("a", b"changed")],
+            &conditions
+        ),
+        Err(Error::Conflict(_))
+    ));
+
+    // The same holds after the volume is sealed.
+    spool.seal_archive(&volume, normal()).unwrap();
+    let replay = guarded(&spool, &volume, "two", &[input("a", b"two")], &conditions).unwrap();
+    assert!(replay.already_committed);
+    assert_eq!(replay.records, receipt.records);
+    assert!(matches!(
+        guarded(
+            &spool,
+            &volume,
+            "two",
+            &[input("a", b"two")],
+            &expect(&[("a", Expect::Generation(2))]),
+        ),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn a_guarded_batch_confirmed_before_its_receipt_replays_with_the_same_conditions() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    let conditions = expect(&[("a", Expect::Absent)]);
+    let objects = [input("a", b"valid")];
+    assert!(matches!(
+        spool.archive_batch_expecting(
+            &volume,
+            &id("batch"),
+            &objects,
+            &conditions,
+            fault(Stop::AppendWatermark)
+        ),
+        Err(Error::Interrupted(Stop::AppendWatermark))
+    ));
+    drop(spool);
+
+    let spool = root.reopen();
+    let replay = spool
+        .archive_batch_expecting(&volume, &id("batch"), &objects, &conditions, normal())
+        .unwrap();
+    assert!(replay.already_committed);
+    assert_eq!(replay.records[0].asset.generation, 1);
+    // The same content under different conditions is not the same batch.
+    assert!(matches!(
+        spool.archive_batch_expecting(
+            &volume,
+            &id("batch"),
+            &objects,
+            &expect(&[("a", Expect::Generation(1))]),
+            normal()
+        ),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn expectation_declarations_are_validated() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    assert!(matches!(
+        guarded(
+            &spool,
+            &volume,
+            "one",
+            &[input("a", b"one")],
+            &expect(&[("b", Expect::Absent)]),
+        ),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        guarded(
+            &spool,
+            &volume,
+            "one",
+            &[input("a", b"one")],
+            &expect(&[("a", Expect::Generation(0))]),
+        ),
+        Err(Error::Invalid(_))
+    ));
+    // Nothing was written by the rejected declarations.
+    assert_eq!(spool.media().info(&volume).unwrap().watermark.records, 0);
+}
+
+#[test]
+fn competing_upstreams_cannot_both_replace_the_same_generation() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(&spool, &volume, "base", &[input("a", b"v1")]);
+    // Two upstreams both build a replacement on generation 1.
+    let first = guarded(
+        &spool,
+        &volume,
+        "up-1",
+        &[input("a", b"from-upstream-1")],
+        &expect(&[("a", Expect::Generation(1))]),
+    )
+    .unwrap();
+    assert_eq!(first.records[0].asset.generation, 2);
+    let second = guarded(
+        &spool,
+        &volume,
+        "up-2",
+        &[input("a", b"from-upstream-2")],
+        &expect(&[("a", Expect::Generation(1))]),
+    );
+    let Err(Error::Stale { conflicts }) = second else {
+        panic!("expected a stale-input rejection, got {second:?}");
+    };
+    assert_eq!(conflicts[0].actual, Some(2));
+    // The loser's batch left nothing behind.
+    assert!(spool.archive_receipt(&volume, &id("up-2")).is_err());
+    assert_eq!(spool.media().info(&volume).unwrap().watermark.records, 2);
 }
