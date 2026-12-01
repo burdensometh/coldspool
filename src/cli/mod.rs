@@ -25,7 +25,7 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   catalog get KEY
   catalog history KEY
   catalog retention EPOCH
-  retrieve enqueue REQUEST KEY DESTINATION [--tier rush|standard|bulk]
+  retrieve enqueue REQUEST KEY DESTINATION [--tier rush|standard|bulk] [--range START..END]
   retrieve plan [--limit COUNT]
   retrieve run [--limit COUNT] [--trace]
   retrieve list
@@ -295,11 +295,14 @@ fn retrieve(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
     match action.as_str() {
         "enqueue" => {
             let tier = args.option("--tier")?;
+            let range = args.option("--range")?;
             let request = args.parse("request id")?;
             let key = args.parse("object key")?;
             let destination = args.parse("destination")?;
             args.finish()?;
-            output::request(&spool.enqueue(&request, &key, &destination, tier)?);
+            output::request(
+                &spool.enqueue_range(&request, &key, &destination, tier, range)?,
+            );
         }
         "plan" => {
             let limit = args.option("--limit")?.unwrap_or(usize::MAX);
@@ -337,9 +340,28 @@ fn retrieve(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
             args.finish()?;
             match action.as_str() {
                 "status" => output::request(&spool.request(&id)?),
-                "deliver" => output::delivered(spool, &spool.deliver(&id, fault)?),
-                "receipt" => output::delivered(spool, &spool.delivery_receipt(&id)?),
-                "audit" => output::delivered(spool, &spool.audit_delivery(&id)?),
+                "deliver" => {
+                    if spool.request(&id)?.is_range() {
+                        spool.deliver(&id, fault)?;
+                        output::range_delivery(spool, &spool.range_receipt(&id)?)
+                    } else {
+                        output::delivered(spool, &spool.deliver(&id, fault)?)
+                    }
+                }
+                "receipt" => {
+                    if spool.request(&id)?.is_range() {
+                        output::range_delivery(spool, &spool.range_receipt(&id)?)
+                    } else {
+                        output::delivered(spool, &spool.delivery_receipt(&id)?)
+                    }
+                }
+                "audit" => {
+                    if spool.request(&id)?.is_range() {
+                        output::range_delivery(spool, &spool.audit_range(&id)?)
+                    } else {
+                        output::delivered(spool, &spool.audit_delivery(&id)?)
+                    }
+                }
                 "retry" => output::request(&spool.retry(&id)?),
                 "cancel" => output::request(&spool.cancel(&id)?),
                 "reclaim" => println!("reclaimed\t{id}\tbytes={}", spool.reclaim(&id)?),

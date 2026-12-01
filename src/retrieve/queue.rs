@@ -1,12 +1,14 @@
-use super::{Request, State};
+use super::{ByteRange, Request, State};
 use crate::{
-    Asset, Error, Id, Result,
+    Asset, Digest, Error, Id, Result,
     volume::{Location, ReadTicket},
     wire,
 };
 use std::{collections::BTreeSet, fmt::Write, path::Path};
 
 const HEADER: &str = "COLD-SPOOL-RETRIEVE-V1";
+const FULL_FIELDS: usize = 14;
+const RANGE_FIELDS: usize = FULL_FIELDS + 3;
 
 #[derive(Default)]
 pub(super) struct Queue {
@@ -66,7 +68,7 @@ pub(super) fn save(path: &Path, queue: &Queue) -> Result<()> {
             State::Failed(error) => error.replace(['\t', '\r', '\n'], " "),
             _ => "-".into(),
         };
-        writeln!(
+        let _ = write!(
             body,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{detail}",
             item.id,
@@ -82,13 +84,47 @@ pub(super) fn save(path: &Path, queue: &Queue) -> Result<()> {
             location.end,
             ticket.length,
             ticket.digest,
-        )
-        .expect("string write");
+        );
+        if let Some(range) = item.range {
+            let range_digest = item
+                .range_digest
+                .map_or("-".to_owned(), |digest| digest.to_string());
+            let _ = write!(
+                body,
+                "\t{}\t{}\t{range_digest}",
+                range.start,
+                range.end,
+            );
+        }
+        body.push('\n');
     }
     wire::store(path, HEADER, &body)
 }
 
 fn decode(row: &str) -> Result<Request> {
+    let columns: Vec<&str> = row.split('\t').collect();
+    let range = match columns.len() {
+        FULL_FIELDS => None,
+        RANGE_FIELDS => {
+            let start = wire::number(columns[FULL_FIELDS], "range start")?;
+            let end = wire::number(columns[FULL_FIELDS + 1], "range end")?;
+            let interval = ByteRange::new(start, end)?;
+            let digest_text = columns[FULL_FIELDS + 2];
+            // A dash marks an accepted request whose interval has not been staged yet.
+            let digest = if digest_text == "-" {
+                None
+            } else {
+                Some(wire::parsed::<Digest>(digest_text, "range digest")?)
+            };
+            Some((interval, digest))
+        }
+        other => {
+            return Err(Error::Corrupt(format!(
+                "retrieve queue row has {other} fields"
+            )));
+        }
+    };
+    let base = columns[..FULL_FIELDS].join("\t");
     let [
         id,
         sequence,
@@ -104,7 +140,7 @@ fn decode(row: &str) -> Result<Request> {
         length,
         digest,
         detail,
-    ] = wire::fields(row)?;
+    ] = wire::fields(&base)?;
     let state = match (status, detail) {
         ("pending", "-") => State::Pending,
         ("staged", "-") => State::Staged,
@@ -135,6 +171,13 @@ fn decode(row: &str) -> Result<Request> {
         length,
         digest: wire::parsed(digest, "queued digest")?,
     };
+    let (range, range_digest) = match range {
+        Some((interval, stored)) => {
+            interval.check_bounds(length)?;
+            (Some(interval), stored)
+        }
+        None => (None, None),
+    };
     Ok(Request {
         id: wire::parsed(id, "request id")?,
         destination: wire::parsed(destination, "request destination")?,
@@ -142,6 +185,8 @@ fn decode(row: &str) -> Result<Request> {
         tier: wire::parsed(tier, "request priority")?,
         attempts: wire::number(attempts, "request attempts")?,
         ticket,
+        range,
+        range_digest,
         state,
     })
 }

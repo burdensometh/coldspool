@@ -82,8 +82,17 @@ pub(super) fn entry(item: &Entry) {
 }
 
 pub(super) fn request(item: &Request) {
+    let range = match (item.range, &item.range_digest) {
+        (Some(interval), Some(digest)) => format!(
+            "\trange={}\trange_bytes={}\trange_digest={digest}",
+            interval,
+            interval.len()
+        ),
+        (Some(interval), None) => format!("\trange={}\trange_bytes={}", interval, interval.len()),
+        (None, _) => String::new(),
+    };
     println!(
-        "request\t{}\t{}\t{}\t{}\t{}\t{}\tsequence={}\tattempts={}{}",
+        "request\t{}\t{}\t{}\t{}\t{}\t{}\tsequence={}\tattempts={}{range}{}",
         item.id,
         item.state,
         item.ticket.asset,
@@ -120,6 +129,25 @@ pub(super) fn delivered(spool: &Spool, receipt: &Delivered) {
         receipt.ticket.location,
         receipt.ticket.length,
         receipt.ticket.digest,
+        spool.delivery_path(&receipt.destination).display(),
+    );
+}
+
+pub(super) fn range_delivery(
+    spool: &Spool,
+    receipt: &coldspool::staging::RangeDelivered,
+) {
+    println!(
+        "range-delivery\t{}\t{}\tsource={}\t{}\tsource_length={}\tsource_digest={}\trange={}\tresult_length={}\trange_digest={}\t{}",
+        receipt.request,
+        receipt.destination,
+        receipt.source.asset,
+        receipt.source.location,
+        receipt.source.length,
+        receipt.source.digest,
+        receipt.range,
+        receipt.result.length,
+        receipt.result.digest,
         spool.delivery_path(&receipt.destination).display(),
     );
 }

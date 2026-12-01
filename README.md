@@ -24,12 +24,19 @@ coldspool --root /tmp/archive volume use A
 coldspool --root /tmp/archive archive A batch-1 report=./report.bin
 coldspool --root /tmp/archive volume seal A
 coldspool --root /tmp/archive retrieve enqueue req-1 report out-1 --tier rush
+coldspool --root /tmp/archive retrieve enqueue req-2 report out-2 --range 1024..2048
 coldspool --root /tmp/archive retrieve run --trace
 coldspool --root /tmp/archive retrieve deliver req-1
 coldspool --root /tmp/archive retrieve audit req-1
 ```
 
 Delivery is at `/tmp/archive/delivered/out-1.bin`. A later generation leaves existing request tickets pinned. By default a new request uses the object's latest sealed generation and its archive tier. Priority is rush, standard, then bulk. Within a tier, volumes are grouped by the earliest queued member and each volume's reads are sorted by media offset. Each batch starts a fresh drive session. Trace events show each data seek and successful physical read, including reads whose payload checksum then failed. Index bytes read when mounting are reported separately. Retention dates are advisory and use the archive timestamp with v1 tier durations of 30, 90 and 365 days, respectively.
+
+## Partial-object retrieval
+
+`retrieve enqueue` accepts `--range START..END`, where the start is included and the end excluded. The interval must be non-empty and lie completely inside the pinned object's payload; an out-of-bounds or inverted request is rejected before any queue or destination state is written. Accepting a range request pins the same source frame a whole-object request pins: the object generation, physical volume extent and full-object digest are recorded up front. Scheduling, drive mounting and the source-frame read are identical to whole-object requests, so range and ordinary v1 requests run together in one batch.
+
+At staging time the complete source frame is read and verified against its full-object digest. Only after that succeeds is the requested interval sliced out, given its own length and SHA-256, and staged. A delivery therefore contains exactly the requested bytes and never the surrounding object. Range receipts (`staging/REQUEST.range.v1` and `receipts/REQUEST.range.*.v1`) record both the source ticket and a separate interval-result ticket, so the source object and the delivered interval can be checked independently. If the source frame fails verification, no interval is staged and nothing is published to the destination. Whole-object requests keep their original v1 queue rows and receipt files unchanged.
 
 ## Recovery and bounded effects
 

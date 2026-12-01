@@ -28,16 +28,23 @@ run volume seal CART-B
 run retrieve enqueue new-atlas atlas atlas-v2
 run retrieve enqueue polar-job polar polar
 run retrieve enqueue delta-job delta delta --tier bulk
+# Recover just a byte interval of the latest archived atlas; start is included, end excluded.
+run retrieve enqueue atlas-slice atlas atlas-slice --range 9..16
 run retrieve plan
 run retrieve run --trace | tee "$work/out/retrieve.log"
-grep -q 'mounts=2.*switches=1.*seeks=2' "$work/out/retrieve.log"
+grep -q 'mounts=2.*switches=1.*seeks=3' "$work/out/retrieve.log"
 run retrieve deliver old-atlas
 run retrieve deliver new-atlas
 run retrieve deliver polar-job
 run retrieve deliver delta-job
+run retrieve deliver atlas-slice
 for item in atlas-v1 atlas-v2 polar delta; do
     cmp "$work/in/$item" "$root/delivered/$item.bin"
 done
+# The slice holds only the requested interval; the receipt separates source and interval digests.
+dd if="$work/in/atlas-v2" bs=1 skip=9 count=7 status=none > "$work/out/atlas-slice.expected"
+cmp "$work/out/atlas-slice.expected" "$root/delivered/atlas-slice.bin"
+run retrieve audit atlas-slice
 run retrieve reclaim old-atlas
 run retrieve audit old-atlas
 run repair verify CART-A --trace

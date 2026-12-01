@@ -1,5 +1,6 @@
 use crate::{
     Asset, Error, Id, Result,
+    retrieve::ByteRange,
     volume::{Location, ReadTicket},
     wire,
 };
@@ -8,6 +9,9 @@ use std::path::Path;
 const STAGE: &str = "COLD-SPOOL-STAGE-V1";
 const DELIVERY: &str = "COLD-SPOOL-DELIVERY-V1";
 const INTENT: &str = "COLD-SPOOL-DELIVERY-INTENT-V1";
+const RANGE_STAGE: &str = "COLD-SPOOL-RANGE-STAGE-V1";
+const RANGE_DELIVERY: &str = "COLD-SPOOL-RANGE-DELIVERY-V1";
+const RANGE_INTENT: &str = "COLD-SPOOL-RANGE-DELIVERY-INTENT-V1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Staged {
@@ -20,6 +24,24 @@ pub struct Delivered {
     pub request: Id,
     pub destination: Id,
     pub ticket: ReadTicket,
+}
+
+/// Range receipts pin both the source object frame and the independently verified interval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeStaged {
+    pub request: Id,
+    pub source: ReadTicket,
+    pub range: ByteRange,
+    pub result: ReadTicket,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeDelivered {
+    pub request: Id,
+    pub destination: Id,
+    pub source: ReadTicket,
+    pub range: ByteRange,
+    pub result: ReadTicket,
 }
 
 pub(super) fn load_stage(path: &Path) -> Result<Option<Staged>> {
@@ -140,4 +162,124 @@ fn decode_ticket(row: &str) -> Result<ReadTicket> {
         length,
         digest: wire::parsed(digest, "receipt digest")?,
     })
+}
+
+pub(super) fn save_range_stage(path: &Path, receipt: &RangeStaged) -> Result<()> {
+    let body = format!(
+        "{}\n{}\n{}\n{}\n",
+        receipt.request,
+        encode_ticket(&receipt.source),
+        encode_range(receipt.range),
+        encode_ticket(&receipt.result),
+    );
+    wire::store(path, RANGE_STAGE, &body)
+}
+
+pub(super) fn load_range_stage(path: &Path) -> Result<Option<RangeStaged>> {
+    let rows = match read_rows(path, RANGE_STAGE)? {
+        Some(rows) => rows,
+        None => return Ok(None),
+    };
+    let [request, source, interval, result] = rows.as_slice() else {
+        return Err(Error::Corrupt(
+            "range stage receipt must contain request, source, interval and result".into(),
+        ));
+    };
+    Ok(Some(RangeStaged {
+        request: wire::parsed(request, "range stage request")?,
+        source: decode_ticket(source)?,
+        range: decode_range(interval)?,
+        result: decode_ticket(result)?,
+    }))
+}
+
+pub(super) fn save_range_delivery(path: &Path, receipt: &RangeDelivered) -> Result<()> {
+    wire::store(path, RANGE_DELIVERY, &range_delivery_body(receipt))
+}
+
+pub(super) fn load_range_delivery(path: &Path) -> Result<Option<RangeDelivered>> {
+    decode_range_delivery(path, RANGE_DELIVERY)
+}
+
+pub(super) fn save_range_intent(path: &Path, receipt: &RangeDelivered) -> Result<()> {
+    wire::store(path, RANGE_INTENT, &range_delivery_body(receipt))
+}
+
+pub(super) fn load_range_intent(path: &Path) -> Result<Option<RangeDelivered>> {
+    decode_range_delivery(path, RANGE_INTENT)
+}
+
+fn decode_range_delivery(path: &Path, version: &str) -> Result<Option<RangeDelivered>> {
+    let rows = match read_rows(path, version)? {
+        Some(rows) => rows,
+        None => return Ok(None),
+    };
+    let [request, destination, source, interval, result] = rows.as_slice() else {
+        return Err(Error::Corrupt(
+            "range delivery receipt must contain request, destination, source, interval and result"
+                .into(),
+        ));
+    };
+    Ok(Some(RangeDelivered {
+        request: wire::parsed(request, "range delivery request")?,
+        destination: wire::parsed(destination, "range delivery destination")?,
+        source: decode_ticket(source)?,
+        range: decode_range(interval)?,
+        result: decode_ticket(result)?,
+    }))
+}
+
+fn read_rows(path: &Path, header: &str) -> Result<Option<Vec<String>>> {
+    match wire::rows(path, header) {
+        Ok(rows) => Ok(Some(rows)),
+        Err(error) if error.is_missing_file() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn range_delivery_body(receipt: &RangeDelivered) -> String {
+    format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        receipt.request,
+        receipt.destination,
+        encode_ticket(&receipt.source),
+        encode_range(receipt.range),
+        encode_ticket(&receipt.result),
+    )
+}
+
+fn encode_range(range: ByteRange) -> String {
+    format!("{}..{}", range.start, range.end)
+}
+
+fn decode_range(row: &str) -> Result<ByteRange> {
+    row.parse()
+}
+
+/// Require that a range receipt's result ticket matches the interval taken from its source.
+pub(super) fn check_range_integrity(receipt: &RangeStaged) -> Result<()> {
+    check_range_parts(&receipt.source, receipt.range, &receipt.result)
+}
+
+pub(super) fn check_delivery_range_integrity(receipt: &RangeDelivered) -> Result<()> {
+    check_range_parts(&receipt.source, receipt.range, &receipt.result)
+}
+
+fn check_range_parts(
+    source: &ReadTicket,
+    range: ByteRange,
+    result: &ReadTicket,
+) -> Result<()> {
+    range.check_bounds(source.length)?;
+    // The interval result is the same bytes taken from the pinned frame: it must keep the
+    // object identity and physical position, while its length is the interval length.
+    if result.asset != source.asset
+        || result.location != source.location
+        || result.length != range.len()
+    {
+        return Err(Error::Corrupt(
+            "range receipt result is inconsistent with its source ticket".into(),
+        ));
+    }
+    Ok(())
 }

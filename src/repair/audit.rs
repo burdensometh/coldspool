@@ -1,7 +1,7 @@
 use crate::{
     Error, Id, Result, Spool,
     catalog::Catalog,
-    retrieve::State,
+    retrieve::{Request, State},
     staging::PublicationState,
     volume::{Location, VolumeState},
 };
@@ -112,6 +112,23 @@ struct Evidence {
     known_placements: BTreeSet<Location>,
 }
 
+/// Verify the pinned source frame against the catalog. Range requests additionally check that
+/// their interval stays inside the archived object and that their result digest was recorded.
+fn audit_request_ticket(catalog: &Catalog, request: &Request) -> Result<()> {
+    let entry = catalog.at_generation(&request.ticket.asset)?;
+    let expected = entry.ticket_at(&request.ticket.location)?;
+    if expected != request.ticket {
+        return Err(Error::Corrupt(format!(
+            "source ticket differs for {}",
+            request.ticket.asset
+        )));
+    }
+    if let Some(range) = request.range {
+        range.check_bounds(entry.length)?;
+    }
+    Ok(())
+}
+
 impl Spool {
     /// Correlate durable state after reopening. This reads media geometry and published staging
     /// or delivery bytes, and does not alter any pointers or advance pending operations.
@@ -161,19 +178,7 @@ impl Spool {
         }
         for request in requests {
             report.requests += 1;
-            if let Err(error) = catalog
-                .at_generation(&request.ticket.asset)
-                .and_then(|entry| {
-                    let expected = entry.ticket_at(&request.ticket.location)?;
-                    if expected != request.ticket {
-                        return Err(Error::Corrupt(format!(
-                            "ticket differs for {}",
-                            request.ticket.asset
-                        )));
-                    }
-                    Ok(())
-                })
-            {
+            if let Err(error) = audit_request_ticket(&catalog, &request) {
                 report.add(
                     Severity::Inconsistent,
                     FindingKind::PlacementMismatch,
@@ -196,8 +201,29 @@ impl Spool {
                     ),
                 );
             }
-            let publication =
-                self.inspect_publication(&request.id, &request.destination, &request.ticket);
+            let publication = if request.is_range() {
+                let Some(range) = request.range else {
+                    report.add(
+                        Severity::Inconsistent,
+                        FindingKind::InvalidPublication,
+                        &request.id,
+                        "range request lost its interval".to_string(),
+                    );
+                    continue;
+                };
+                self.inspect_range_publication(
+                    &request.id,
+                    &request.destination,
+                    &request.ticket,
+                    range,
+                )
+            } else {
+                self.inspect_publication(
+                    &request.id,
+                    &request.destination,
+                    &request.ticket,
+                )
+            };
             match publication {
                 Ok(publication) => {
                     audit_publication(&mut report, &request.id, &request.state, publication)

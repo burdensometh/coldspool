@@ -1,7 +1,7 @@
 use coldspool::{
     Asset, Config, Digest, Error, Fault, Id, Spool, Stop, Tier,
     ingest::Input,
-    retrieve::State,
+    retrieve::{ByteRange, State},
     volume::{Drive, Layout, VolumeState},
 };
 use std::{
@@ -505,4 +505,214 @@ fn competing_open_is_rejected_until_lock_holder_exits() {
     assert!(matches!(Spool::open(&root.0), Err(Error::Busy)));
     drop(spool);
     assert!(Spool::open(&root.0).is_ok());
+}
+
+#[test]
+fn byte_range_request_delivers_only_the_requested_interval_with_dual_digests() {
+    let root = Root::new();
+    let spool = root.init();
+    let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    sealed(&spool, &[input("obj", payload)]);
+    let range = ByteRange::new(4, 10).unwrap();
+    let request = spool
+        .enqueue_range(&id("part"), &id("obj"), &id("part-out"), None, Some(range))
+        .unwrap();
+    assert_eq!(request.range, Some(range));
+    assert!(request.range_digest.is_none());
+
+    // Out-of-bounds and empty ranges are rejected before any destination is touched.
+    let before = spool.requests().unwrap().len();
+    assert!(matches!(
+        spool.enqueue_range(
+            &id("oob"),
+            &id("obj"),
+            &id("oob-out"),
+            None,
+            Some(ByteRange::new(30, 40).unwrap())
+        ),
+        Err(Error::Invalid(_))
+    ));
+    assert!(ByteRange::new(5, 5).is_err());
+    assert!(spool.requests().unwrap().len() == before);
+    assert!(!spool.delivery_path(&id("oob-out")).exists());
+
+    spool.stage_pending(1, normal()).unwrap();
+    let staged = spool.request(&id("part")).unwrap();
+    assert_eq!(staged.state, State::Staged);
+    let range_digest = staged.range_digest.unwrap();
+    assert_eq!(range_digest, Digest::of(b"456789"));
+    assert_ne!(range_digest, staged.ticket.digest);
+
+    let delivered = spool.deliver(&id("part"), normal()).unwrap();
+    // The public delivery ticket describes the interval, not the source object.
+    assert_eq!(delivered.ticket.length, 6);
+    assert_eq!(delivered.ticket.digest, range_digest);
+    let path = spool.delivery_path(&id("part-out"));
+    assert_eq!(fs::read(&path).unwrap(), b"456789");
+
+    let receipt = spool.range_receipt(&id("part")).unwrap();
+    assert_eq!(receipt.source.digest, Digest::of(payload));
+    assert_eq!(receipt.source.length, payload.len() as u64);
+    assert_eq!(receipt.result.digest, range_digest);
+    assert_eq!(receipt.result.length, 6);
+    assert_eq!(receipt.range, range);
+    // Source and interval results are independently checkable on the same receipt.
+    assert_ne!(receipt.source.digest, receipt.result.digest);
+
+    let audited = spool.audit_range(&id("part")).unwrap();
+    assert_eq!(audited, receipt);
+    assert_eq!(spool.reclaim(&id("part")).unwrap(), 6);
+}
+
+#[test]
+fn range_requests_pin_generation_and_position_alongside_whole_object_requests() {
+    let root = Root::new();
+    let spool = root.init();
+    let first = sealed(&spool, &[input("a", b"old-generation"), input("b", b"neighbor")]);
+    spool
+        .enqueue_range(
+            &id("slice"),
+            &id("a"),
+            &id("slice-out"),
+            Some(Tier::Rush),
+            Some(ByteRange::new(0, 3).unwrap()),
+        )
+        .unwrap();
+    let second = id("second");
+    spool.roll_volume(&first, &second, None, normal()).unwrap();
+    append(
+        &spool,
+        &second,
+        "two",
+        &[input("a", b"new-generation-payload"), input("c", b"see")],
+    );
+    spool.seal_archive(&second, normal()).unwrap();
+    // A later whole-object request resolves to the new generation; the range stays on gen 1.
+    spool.enqueue(&id("whole"), &id("a"), &id("whole-out"), None).unwrap();
+
+    let slice = spool.request(&id("slice")).unwrap();
+    let whole = spool.request(&id("whole")).unwrap();
+    assert_eq!(slice.ticket.asset.generation, 1);
+    assert_eq!(whole.ticket.asset.generation, 2);
+    assert_eq!(slice.ticket.location.volume, first);
+    assert_eq!(whole.ticket.location.volume, second);
+
+    spool.stage_pending(2, normal()).unwrap();
+    spool.deliver(&id("slice"), normal()).unwrap();
+    spool.deliver(&id("whole"), normal()).unwrap();
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("slice-out"))).unwrap(),
+        b"old"
+    );
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("whole-out"))).unwrap(),
+        b"new-generation-payload"
+    );
+    // Reopening preserves the pinned range and its digest.
+    drop(spool);
+    let spool = root.reopen();
+    let reopened = spool.request(&id("slice")).unwrap();
+    assert_eq!(reopened.ticket.asset.generation, 1);
+    assert_eq!(reopened.range, Some(ByteRange::new(0, 3).unwrap()));
+    assert_eq!(reopened.range_digest, Some(Digest::of(b"old")));
+    assert_eq!(spool.audit_archive().unwrap().inconsistent(), 0);
+}
+
+#[test]
+fn source_frame_failure_blocks_range_publication_and_leaves_destination_untouched() {
+    let root = Root::new();
+    let spool = root.init();
+    let first = sealed(&spool, &[input("bad", b"first-payload")]);
+    let second = id("second");
+    spool.roll_volume(&first, &second, None, normal()).unwrap();
+    append(&spool, &second, "two", &[input("good", b"second")]);
+    spool.seal_archive(&second, normal()).unwrap();
+    // Corrupt the last payload byte of the frame on the first volume.
+    let record = &spool.media().records(&first).unwrap()[0];
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(spool.media().media_path(&first))
+        .unwrap();
+    file.seek(SeekFrom::Start(record.location.end - 1)).unwrap();
+    file.write_all(b"!").unwrap();
+    file.sync_all().unwrap();
+
+    spool
+        .enqueue_range(
+            &id("bad-slice"),
+            &id("bad"),
+            &id("bad-out"),
+            None,
+            Some(ByteRange::new(0, 4).unwrap()),
+        )
+        .unwrap();
+    let batch = spool.stage_pending(1, normal()).unwrap();
+    assert_eq!(batch.failed(), 1);
+    // A failed source-frame verification never produces bytes at the destination.
+    assert!(!spool.delivery_path(&id("bad-out")).exists());
+    let request = spool.request(&id("bad-slice")).unwrap();
+    assert!(matches!(request.state, State::Failed(_)));
+    assert!(request.range_digest.is_none());
+    // The request can be retried with its original ticket and interval.
+    spool.retry(&id("bad-slice")).unwrap();
+    let retried = spool.request(&id("bad-slice")).unwrap();
+    assert_eq!(retried.state, State::Pending);
+    assert_eq!(retried.range, Some(ByteRange::new(0, 4).unwrap()));
+}
+
+#[test]
+fn full_object_requests_keep_the_v1_queue_and_receipt_shapes() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"whole object")]);
+    spool.enqueue(&id("r"), &id("a"), &id("out"), None).unwrap();
+    spool.stage_pending(1, normal()).unwrap();
+    spool.deliver(&id("r"), normal()).unwrap();
+    // Whole-object requests carry no range fields.
+    let request = spool.request(&id("r")).unwrap();
+    assert!(!request.is_range());
+    assert_eq!(request.range, None);
+    assert_eq!(request.range_digest, None);
+    // Only v1-named receipt files exist; no range siblings.
+    assert!(spool.path().join("receipts/r.delivery.v1").exists());
+    assert!(!spool
+        .path()
+        .join("receipts/r.range.delivery.v1")
+        .exists());
+    spool.reclaim(&id("r")).unwrap();
+    assert!(spool
+        .path()
+        .join("staging")
+        .read_dir()
+        .unwrap()
+        .next()
+        .is_none());
+}
+
+#[test]
+fn full_length_range_is_valid_and_foreign_destination_is_refused() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"same")]);
+    // A range covering the entire object shares the object digest but stays a range request.
+    let whole = ByteRange::new(0, 4).unwrap();
+    spool
+        .enqueue_range(&id("r"), &id("a"), &id("out"), None, Some(whole))
+        .unwrap();
+    spool.stage_pending(1, normal()).unwrap();
+    let staged = spool.request(&id("r")).unwrap();
+    assert_eq!(staged.range_digest, Some(Digest::of(b"same")));
+    // An externally created destination, even with matching bytes, is never claimed.
+    fs::write(spool.delivery_path(&id("out")), b"same").unwrap();
+    assert!(matches!(
+        spool.deliver(&id("r"), normal()),
+        Err(Error::Conflict(_))
+    ));
+    fs::remove_file(spool.delivery_path(&id("out"))).unwrap();
+    spool.deliver(&id("r"), normal()).unwrap();
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("out"))).unwrap(),
+        b"same"
+    );
+    assert_eq!(spool.audit_archive().unwrap().inconsistent(), 0);
 }
