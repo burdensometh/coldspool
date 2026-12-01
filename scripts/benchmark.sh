@@ -40,8 +40,9 @@ for n in 253 251 249 247 245 243 241 239 237; do
 done
 measure() {
     local label="$1" objects="$2" start elapsed metrics
+    shift 2
     start=$(date +%s%N)
-    run retrieve run --trace > "$work/out/$label.tsv"
+    run retrieve run --trace "$@" > "$work/out/$label.tsv"
     elapsed=$(( ($(date +%s%N) - start) / 1000 ))
     printf '%s\t%s\t%s\n' "$label" "$objects" "$elapsed" | tee -a "$work/out/timing.tsv"
     metrics=$(sed -n '/^metrics/p' "$work/out/$label.tsv")
@@ -59,3 +60,9 @@ measure grouped-volume-switches 12
 grep -q 'mounts=3.*switches=2.*seeks=3.*payload_bytes=49152' "$work/out/grouped-volume-switches.tsv"
 run retrieve deliver V3-opt255 > "$work/out/delivery.tsv"
 cmp "$payload" "$root/delivered/V3-output255.bin"
+
+for n in 254 252 250 248 246 244 242 240 238; do
+    run retrieve enqueue "gap$n" "V1-key$n" "gapout$n" >/dev/null
+done
+measure merged-gap-reads 9 --gap 4173
+grep -q 'mounts=1.*switches=0.*seeks=1.*gap_bytes=33384.*payload_bytes=36864' "$work/out/merged-gap-reads.tsv"

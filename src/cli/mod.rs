@@ -27,7 +27,7 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   catalog retention EPOCH
   retrieve enqueue REQUEST KEY DESTINATION [--tier rush|standard|bulk]
   retrieve plan [--limit COUNT]
-  retrieve run [--limit COUNT] [--trace]
+  retrieve run [--limit COUNT] [--gap BYTES] [--trace]
   retrieve list
   retrieve status REQUEST
   retrieve deliver REQUEST
@@ -310,9 +310,10 @@ fn retrieve(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
         }
         "run" => {
             let limit = args.option("--limit")?.unwrap_or(usize::MAX);
+            let gap = args.option("--gap")?.unwrap_or(0);
             let trace = args.flag("--trace")?;
             args.finish()?;
-            let batch = spool.stage_pending(limit, fault)?;
+            let batch = spool.stage_pending_merged(limit, gap, fault)?;
             for work in &batch.results {
                 println!(
                     "work\t{}\t{}{}",

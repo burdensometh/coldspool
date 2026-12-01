@@ -60,6 +60,20 @@ pub(crate) fn read_exact(file: &mut File, path: &Path, bytes: &mut [u8]) -> Resu
         .map_err(|error| Error::io("read", path, error))
 }
 
+pub(crate) fn skip(file: &mut File, path: &Path, bytes: u64) -> Result<()> {
+    let mut limited = file.take(bytes);
+    let copied =
+        io::copy(&mut limited, &mut io::sink()).map_err(|error| Error::io("skip", path, error))?;
+    if copied != bytes {
+        return Err(Error::Corrupt(format!(
+            "media ended {} bytes early in {}",
+            bytes - copied,
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn remove_if_exists(path: &Path) -> Result<bool> {
     match fs::remove_file(path) {
         Ok(()) => {

@@ -2,7 +2,7 @@ use coldspool::{
     Asset, Config, Digest, Error, Fault, Id, Spool, Stop, Tier,
     ingest::Input,
     retrieve::State,
-    volume::{Drive, Layout, VolumeState},
+    volume::{Drive, Event, Layout, VolumeState},
 };
 use std::{
     fs::{self, OpenOptions},
@@ -333,6 +333,165 @@ fn batch_priorities_and_preferred_locations_remain_pinned_across_reopen() {
     assert_eq!(
         fs::read(spool.delivery_path(&new.destination)).unwrap(),
         b"new"
+    );
+}
+
+#[test]
+fn neighboring_requests_share_one_sequential_read_within_the_gap_limit() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = sealed(
+        &spool,
+        &[
+            input("a", b"aaaaaaaaaa"),
+            input("b", b"bbbbbbbbbb"),
+            input("c", b"cccccccccc"),
+            input("d", b"dddddddddd"),
+        ],
+    );
+    let records = spool.media().records(&volume).unwrap();
+    let skipped = records[2].location.clone();
+    let frame = skipped.span();
+    spool
+        .enqueue(&id("ra"), &id("a"), &id("out-a"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("rb"), &id("b"), &id("out-b"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("rd"), &id("d"), &id("out-d"), None)
+        .unwrap();
+
+    let batch = spool.stage_pending_merged(3, frame, normal()).unwrap();
+    assert_eq!(
+        batch
+            .results
+            .iter()
+            .map(|work| (work.request.as_str(), work.state.clone()))
+            .collect::<Vec<_>>(),
+        [
+            ("ra", State::Staged),
+            ("rb", State::Staged),
+            ("rd", State::Staged)
+        ]
+    );
+    let metrics = batch.trace.metrics();
+    assert_eq!((metrics.mounts, metrics.seeks), (1, 1));
+    assert_eq!(metrics.seek_bytes, Layout::HEADER_BYTES);
+    assert_eq!(metrics.gap_bytes, frame);
+    assert_eq!(metrics.media_bytes, 3 * frame);
+    assert_eq!(metrics.payload_bytes, 30);
+    assert!(batch.trace.events().contains(&Event::Gap {
+        volume: volume.clone(),
+        from: skipped.offset,
+        to: skipped.end,
+    }));
+    let mut staged: Vec<_> = fs::read_dir(spool.path().join("staging"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    staged.sort();
+    assert_eq!(
+        staged,
+        ["ra.bin", "ra.v1", "rb.bin", "rb.v1", "rd.bin", "rd.v1"]
+    );
+    for (request, destination, bytes) in [
+        ("ra", "out-a", b"aaaaaaaaaa" as &[u8]),
+        ("rb", "out-b", b"bbbbbbbbbb"),
+        ("rd", "out-d", b"dddddddddd"),
+    ] {
+        spool.deliver(&id(request), normal()).unwrap();
+        assert_eq!(
+            fs::read(spool.delivery_path(&id(destination))).unwrap(),
+            bytes
+        );
+    }
+}
+
+#[test]
+fn requests_beyond_the_gap_limit_keep_independent_seeks() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = sealed(
+        &spool,
+        &[
+            input("a", b"aaaaaaaaaa"),
+            input("b", b"bbbbbbbbbb"),
+            input("c", b"cccccccccc"),
+            input("d", b"dddddddddd"),
+        ],
+    );
+    let frame = spool.media().records(&volume).unwrap()[2].location.span();
+    spool
+        .enqueue(&id("ra"), &id("a"), &id("out-a"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("rb"), &id("b"), &id("out-b"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("rd"), &id("d"), &id("out-d"), None)
+        .unwrap();
+
+    let batch = spool.stage_pending_merged(3, frame - 1, normal()).unwrap();
+    assert!(batch.results.iter().all(|work| work.state == State::Staged));
+    let metrics = batch.trace.metrics();
+    assert_eq!((metrics.mounts, metrics.seeks), (1, 2));
+    assert_eq!(metrics.gap_bytes, 0);
+}
+
+#[test]
+fn a_damaged_record_inside_a_merged_run_fails_only_its_own_request() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = sealed(
+        &spool,
+        &[
+            input("a", b"aaaaaaaaaa"),
+            input("x", b"xxxxxxxxxx"),
+            input("z", b"zzzzzzzzzz"),
+        ],
+    );
+    let records = spool.media().records(&volume).unwrap();
+    let damaged = records[1].location.clone();
+    let last = records[2].location.clone();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(spool.media().media_path(&volume))
+        .unwrap();
+    file.seek(SeekFrom::Start(damaged.end - 1)).unwrap();
+    file.write_all(b"!").unwrap();
+    file.sync_all().unwrap();
+    spool
+        .enqueue(&id("ra"), &id("a"), &id("out-a"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("rx"), &id("x"), &id("out-x"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("rz"), &id("z"), &id("out-z"), None)
+        .unwrap();
+
+    let batch = spool.stage_pending_merged(3, u64::MAX, normal()).unwrap();
+    assert_eq!(batch.failed(), 1);
+    assert_eq!(batch.results[0].state, State::Staged);
+    let State::Failed(detail) = &batch.results[1].state else {
+        panic!("expected payload checksum failure");
+    };
+    assert!(detail.contains("payload checksum"));
+    assert_eq!(batch.results[2].state, State::Staged);
+    let metrics = batch.trace.metrics();
+    assert_eq!((metrics.mounts, metrics.seeks), (2, 0));
+    assert_eq!(metrics.gap_bytes, Layout::HEADER_BYTES + last.offset);
+    assert!(spool.deliver(&id("rx"), normal()).is_err());
+    spool.deliver(&id("ra"), normal()).unwrap();
+    spool.deliver(&id("rz"), normal()).unwrap();
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("out-a"))).unwrap(),
+        b"aaaaaaaaaa"
+    );
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("out-z"))).unwrap(),
+        b"zzzzzzzzzz"
     );
 }
 

@@ -15,6 +15,11 @@ pub enum Event {
         from: u64,
         to: u64,
     },
+    Gap {
+        volume: Id,
+        from: u64,
+        to: u64,
+    },
     Read {
         volume: Id,
         offset: u64,
@@ -29,6 +34,7 @@ pub struct Metrics {
     pub switches: u64,
     pub seeks: u64,
     pub seek_bytes: u64,
+    pub gap_bytes: u64,
     pub media_bytes: u64,
     pub payload_bytes: u64,
     pub index_bytes: u64,
@@ -72,6 +78,9 @@ impl Trace {
                 self.metrics.seeks += 1;
                 self.metrics.seek_bytes += from.abs_diff(*to);
             }
+            Event::Gap { from, to, .. } => {
+                self.metrics.gap_bytes += to.saturating_sub(*from);
+            }
             Event::Read {
                 frame_bytes,
                 payload_bytes,
@@ -100,6 +109,13 @@ impl fmt::Display for Event {
                     from.abs_diff(*to)
                 )
             }
+            Self::Gap { volume, from, to } => {
+                write!(
+                    f,
+                    "gap\t{volume}\tfrom={from}\tto={to}\tbytes={}",
+                    to.saturating_sub(*from)
+                )
+            }
             Self::Read {
                 volume,
                 offset,
@@ -119,11 +135,12 @@ impl fmt::Display for Metrics {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "mounts={}\tswitches={}\tseeks={}\tseek_bytes={}\tmedia_bytes={}\tpayload_bytes={}\tindex_bytes={}",
+            "mounts={}\tswitches={}\tseeks={}\tseek_bytes={}\tgap_bytes={}\tmedia_bytes={}\tpayload_bytes={}\tindex_bytes={}",
             self.mounts,
             self.switches,
             self.seeks,
             self.seek_bytes,
+            self.gap_bytes,
             self.media_bytes,
             self.payload_bytes,
             self.index_bytes,

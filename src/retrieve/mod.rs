@@ -142,13 +142,22 @@ impl Spool {
     }
 
     pub fn stage_pending(&self, limit: usize, fault: Fault) -> Result<Batch> {
+        self.stage_pending_merged(limit, 0, fault)
+    }
+
+    pub fn stage_pending_merged(
+        &self,
+        limit: usize,
+        max_gap_bytes: u64,
+        fault: Fault,
+    ) -> Result<Batch> {
         let work = self.pending_order(limit)?;
         let mut queue = self.load_queue()?;
         let mut drive = Drive::new(self.config().drive.clone());
         let mut batch = Batch::default();
         for item in work {
             let current = queue.get_mut(&item.id)?;
-            let staged = self.stage_one(&item, &mut drive, fault);
+            let staged = self.stage_one(&item, &mut drive, max_gap_bytes, fault);
             current.state = match staged {
                 Ok(()) => State::Staged,
                 Err(error @ Error::Interrupted(_)) => return Err(error),
@@ -168,7 +177,13 @@ impl Spool {
         Ok(batch)
     }
 
-    fn stage_one(&self, item: &Request, drive: &mut Drive, fault: Fault) -> Result<()> {
+    fn stage_one(
+        &self,
+        item: &Request,
+        drive: &mut Drive,
+        max_gap_bytes: u64,
+        fault: Fault,
+    ) -> Result<()> {
         if self
             .staged(&item.id, &item.destination, &item.ticket)?
             .is_some()
@@ -176,7 +191,7 @@ impl Spool {
             return Ok(());
         }
         drive.mount(&self.media(), &item.ticket.location.volume)?;
-        let bytes = drive.read(&item.ticket)?;
+        let bytes = drive.read_with_gap(&item.ticket, max_gap_bytes)?;
         self.stage_bytes(&item.id, &item.destination, &item.ticket, &bytes, fault)?;
         Ok(())
     }

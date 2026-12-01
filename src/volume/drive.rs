@@ -4,7 +4,7 @@ use super::{
     media::OpenVolume,
     seek,
 };
-use crate::{Asset, Digest, Error, Id, Result};
+use crate::{Asset, Digest, Error, Id, Result, fs};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadTicket {
@@ -84,6 +84,10 @@ impl Drive {
     }
 
     pub fn read(&mut self, ticket: &ReadTicket) -> Result<Vec<u8>> {
+        self.read_with_gap(ticket, 0)
+    }
+
+    pub fn read_with_gap(&mut self, ticket: &ReadTicket, max_gap_bytes: u64) -> Result<Vec<u8>> {
         let Some(mounted) = &mut self.mounted else {
             return Err(Error::Conflict(format!(
                 "drive {} has no mounted volume",
@@ -96,7 +100,7 @@ impl Drive {
                 self.name, mounted.volume.info.id, ticket.location
             )));
         }
-        let result = mounted.read(ticket, &mut self.trace);
+        let result = mounted.read(ticket, &mut self.trace, max_gap_bytes);
         if result.is_err() {
             self.unmount();
         }
@@ -105,7 +109,12 @@ impl Drive {
 }
 
 impl Mounted {
-    fn read(&mut self, expected: &ReadTicket, trace: &mut Trace) -> Result<Vec<u8>> {
+    fn read(
+        &mut self,
+        expected: &ReadTicket,
+        trace: &mut Trace,
+        max_gap_bytes: u64,
+    ) -> Result<Vec<u8>> {
         let target = &expected.location;
         let item = self
             .index
@@ -119,12 +128,22 @@ impl Mounted {
             return Err(Error::Corrupt(format!("sealed extent differs at {target}")));
         }
         if self.cursor != target.offset {
-            seek(&mut self.volume.file, &self.volume.path, target.offset)?;
-            trace.emit(Event::Seek {
-                volume: target.volume.clone(),
-                from: self.cursor,
-                to: target.offset,
-            });
+            let gap = target.offset.saturating_sub(self.cursor);
+            if gap != 0 && gap <= max_gap_bytes {
+                fs::skip(&mut self.volume.file, &self.volume.path, gap)?;
+                trace.emit(Event::Gap {
+                    volume: target.volume.clone(),
+                    from: self.cursor,
+                    to: target.offset,
+                });
+            } else {
+                seek(&mut self.volume.file, &self.volume.path, target.offset)?;
+                trace.emit(Event::Seek {
+                    volume: target.volume.clone(),
+                    from: self.cursor,
+                    to: target.offset,
+                });
+            }
             self.cursor = target.offset;
         }
         let (record, checksum) = read_record(
