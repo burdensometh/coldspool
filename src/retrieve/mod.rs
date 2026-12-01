@@ -175,10 +175,41 @@ impl Spool {
         {
             return Ok(());
         }
-        drive.mount(&self.media(), &item.ticket.location.volume)?;
-        let bytes = drive.read(&item.ticket)?;
-        self.stage_bytes(&item.id, &item.destination, &item.ticket, &bytes, fault)?;
-        Ok(())
+        let catalog = self.catalog()?;
+        let entry = catalog.at_generation(&item.ticket.asset)?;
+        if entry.ticket_at(&item.ticket.location)? != item.ticket {
+            return Err(Error::Corrupt(format!(
+                "request {} no longer matches its pinned generation",
+                item.id
+            )));
+        }
+        let chain = entry.read_chain();
+        let mut last_error = None;
+        for candidate in chain {
+            match drive
+                .mount(&self.media(), &candidate.location.volume)
+                .and_then(|()| drive.read(&candidate))
+            {
+                Ok(bytes) => {
+                    self.stage_bytes(
+                        &item.id,
+                        &item.destination,
+                        &item.ticket,
+                        &candidate,
+                        &bytes,
+                        fault,
+                    )?;
+                    return Ok(());
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            Error::Conflict(format!(
+                "no readable placement remains for {}",
+                item.ticket.asset
+            ))
+        }))
     }
 
     pub fn deliver(&self, id: &Id, fault: Fault) -> Result<Delivered> {

@@ -114,20 +114,23 @@ pub(super) fn trace(trace: &Trace, details: bool) {
 
 pub(super) fn delivered(spool: &Spool, receipt: &Delivered) {
     println!(
-        "delivery\t{}\t{}\t{}\t{}\t{}\t{}",
+        "delivery\t{}\t{}\t{}\t{}\t{}\t{}\tserved={}\t{}",
         receipt.request,
         receipt.ticket.asset,
         receipt.ticket.location,
         receipt.ticket.length,
         receipt.ticket.digest,
         spool.delivery_path(&receipt.destination).display(),
+        receipt.served.location.volume,
+        receipt.served.location,
     );
 }
 
 pub(super) fn repair_receipt(item: &Receipt) {
     println!(
-        "repair-receipt\t{}\t{}\t{}\t{}\t{}\t{}",
+        "repair-receipt\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         item.operation,
+        item.kind.as_str(),
         item.source.asset,
         item.source.location,
         item.destination.location,

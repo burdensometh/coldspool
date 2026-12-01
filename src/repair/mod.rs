@@ -5,10 +5,10 @@ use crate::volume::{
     Drive, NewRecord, ReadTicket, Record, RecordKind, TailSummary, Trace, VolumeInfo, VolumeState,
 };
 use crate::{Asset, Error, Fault, Id, Result, Spool, Stop, fs};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use audit::{Audit, Finding, FindingKind, Severity};
-pub use journal::Receipt;
+pub use journal::{Receipt, RepairKind};
 
 #[derive(Debug)]
 pub struct Inspection {
@@ -176,9 +176,18 @@ impl Spool {
             )));
         }
         let catalog = self.catalog()?;
-        let active = catalog.active_on(id);
-        let active_bytes = active.iter().map(|entry| entry.length).sum();
-        let active_assets = active.iter().map(|entry| entry.asset.clone()).collect();
+        // Preferred placements block retirement, and so do replica placements: each
+        // replica remains a valid fallback position for its generation and must stay
+        // mounted. Historical rearchive source positions do not block retirement.
+        let mut blocked: BTreeMap<&Asset, u64> = BTreeMap::new();
+        for entry in catalog.active_on(id) {
+            blocked.entry(&entry.asset).or_insert(entry.length);
+        }
+        for entry in catalog.replicas_on(id) {
+            blocked.entry(&entry.asset).or_insert(entry.length);
+        }
+        let active_bytes = blocked.values().copied().sum();
+        let active_assets = blocked.into_keys().cloned().collect();
         let outstanding = self
             .requests()?
             .into_iter()
@@ -218,11 +227,38 @@ impl Spool {
         destination: &Id,
         fault: Fault,
     ) -> Result<Receipt> {
+        self.run_copy(operation, asset, destination, RepairKind::Move, fault)
+    }
+
+    /// Build a second sealed, byte-verified placement of one generation on a separate
+    /// volume without advancing the generation or moving the preferred placement. The
+    /// new copy has no read eligibility until its volume is sealed and its bytes have
+    /// been read back against the source digest.
+    pub fn replicate(
+        &self,
+        operation: &Id,
+        asset: &Asset,
+        destination: &Id,
+        fault: Fault,
+    ) -> Result<Receipt> {
+        self.run_copy(operation, asset, destination, RepairKind::Replica, fault)
+    }
+
+    fn run_copy(
+        &self,
+        operation: &Id,
+        asset: &Asset,
+        destination: &Id,
+        kind: RepairKind,
+        fault: Fault,
+    ) -> Result<Receipt> {
         let mut catalog = self.catalog()?;
         let entry = catalog.at_generation(asset)?;
         let plan_path = self.repair_plan_path(operation);
         if let Some(receipt) = self.repair_receipt_optional(operation)? {
-            if receipt.source.asset != *asset || receipt.destination.location.volume != *destination
+            if receipt.kind != kind
+                || receipt.source.asset != *asset
+                || receipt.destination.location.volume != *destination
             {
                 return Err(Error::Conflict(format!(
                     "repair {operation} has different original arguments"
@@ -234,6 +270,7 @@ impl Spool {
         let plan = match journal::load_plan(&plan_path)? {
             Some(plan)
                 if plan.operation == *operation
+                    && plan.kind == kind
                     && plan.source.asset == *asset
                     && plan.destination == *destination =>
             {
@@ -263,6 +300,7 @@ impl Spool {
                 self.validate_repair_target(&source, destination)?;
                 let plan = journal::Plan {
                     operation: operation.clone(),
+                    kind,
                     source,
                     destination: destination.clone(),
                     tier: entry.tier,
@@ -281,13 +319,17 @@ impl Spool {
             ));
         }
         fault.check(Stop::RepairDestination)?;
-        let changed = catalog.move_preferred(&plan.source, &record)?;
+        let changed = match kind {
+            RepairKind::Move => catalog.move_preferred(&plan.source, &record)?,
+            RepairKind::Replica => catalog.add_replica(&plan.source, &record)?,
+        };
         if changed {
             self.store_catalog(&catalog)?;
         }
         fault.check(Stop::RepairPublish)?;
         let receipt = Receipt {
             operation: operation.clone(),
+            kind,
             source: plan.source,
             destination: dest_ticket,
             tier: plan.tier,

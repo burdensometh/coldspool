@@ -23,6 +23,7 @@ pub struct Entry {
     pub archived_at: u64,
     pub original: Placement,
     pub moves: Vec<Placement>,
+    pub replicas: Vec<Placement>,
 }
 
 impl Entry {
@@ -44,7 +45,33 @@ impl Entry {
     }
 
     pub fn placements(&self) -> impl Iterator<Item = &Placement> {
-        std::iter::once(&self.original).chain(&self.moves)
+        std::iter::once(&self.original)
+            .chain(&self.moves)
+            .chain(&self.replicas)
+    }
+
+    /// Read order for retrieval: the catalog preferred placement first, then every
+    /// other sealed placement of the same generation with locations de-duplicated.
+    pub fn read_chain(&self) -> Vec<ReadTicket> {
+        let mut seen = BTreeSet::new();
+        let mut chain = Vec::new();
+        let mut offer = |placement: &Placement| {
+            if seen.insert(placement.location.clone()) {
+                chain.push(ReadTicket {
+                    asset: self.asset.clone(),
+                    location: placement.location.clone(),
+                    length: self.length,
+                    digest: self.digest,
+                });
+            }
+        };
+        offer(self.preferred());
+        for placement in self.placements() {
+            if placement.location != self.preferred().location {
+                offer(placement);
+            }
+        }
+        chain
     }
 
     pub fn ticket_at(&self, location: &Location) -> Result<ReadTicket> {
@@ -108,6 +135,19 @@ impl Catalog {
             .collect()
     }
 
+    /// Entries that keep a live replica placement on the volume. A replica is part of
+    /// the generation's read chain, so its media cannot be retired while it remains.
+    pub fn replicas_on(&self, volume: &Id) -> Vec<&Entry> {
+        self.entries()
+            .filter(|entry| {
+                entry
+                    .replicas
+                    .iter()
+                    .any(|placement| placement.location.volume == *volume)
+            })
+            .collect()
+    }
+
     pub fn contains_record(&self, record: &Record) -> bool {
         self.entries.get(&record.asset).is_some_and(|entry| {
             entry.tier == record.tier
@@ -119,10 +159,12 @@ impl Catalog {
                         entry.original.location == record.location
                             && entry.original.operation == record.operation
                     }
-                    RecordKind::Copy => entry.moves.iter().any(|placement| {
-                        placement.location == record.location
-                            && placement.operation == record.operation
-                    }),
+                    RecordKind::Copy => {
+                        entry.moves.iter().chain(&entry.replicas).any(|placement| {
+                            placement.location == record.location
+                                && placement.operation == record.operation
+                        })
+                    }
                 }
         })
     }
@@ -156,6 +198,7 @@ impl Catalog {
                     operation: record.operation.clone(),
                 },
                 moves: Vec::new(),
+                replicas: Vec::new(),
             };
             self.entries.insert(entry.asset.clone(), entry);
             added += 1;
@@ -166,19 +209,7 @@ impl Catalog {
 
     pub(crate) fn move_preferred(&mut self, source: &ReadTicket, target: &Record) -> Result<bool> {
         let entry = self.at_generation(&source.asset)?;
-        if target.kind != RecordKind::Copy
-            || target.asset != source.asset
-            || target.length != source.length
-            || target.digest != source.digest
-            || target.tier != entry.tier
-            || target.archived_at != entry.archived_at
-            || target.location.volume == source.location.volume
-        {
-            return Err(Error::Conflict(
-                "repair target differs from source identity or volume boundary".into(),
-            ));
-        }
-        entry.ticket_at(&source.location)?;
+        Self::check_copy_identity(entry, source, target)?;
         if self.contains_record(target) {
             return Ok(false);
         }
@@ -198,6 +229,44 @@ impl Catalog {
         });
         self.validate()?;
         Ok(true)
+    }
+
+    /// Publish a second sealed placement of the same generation and digest. This never
+    /// creates a generation and never moves the preferred placement; the original and
+    /// every earlier copy stay readable.
+    pub(crate) fn add_replica(&mut self, source: &ReadTicket, target: &Record) -> Result<bool> {
+        let entry = self.at_generation(&source.asset)?;
+        Self::check_copy_identity(entry, source, target)?;
+        if self.contains_record(target) {
+            return Ok(false);
+        }
+        let entry = self
+            .entries
+            .get_mut(&source.asset)
+            .expect("checked catalog entry");
+        entry.replicas.push(Placement {
+            location: target.location.clone(),
+            operation: target.operation.clone(),
+        });
+        self.validate()?;
+        Ok(true)
+    }
+
+    fn check_copy_identity(entry: &Entry, source: &ReadTicket, target: &Record) -> Result<()> {
+        if target.kind != RecordKind::Copy
+            || target.asset != source.asset
+            || target.length != source.length
+            || target.digest != source.digest
+            || target.tier != entry.tier
+            || target.archived_at != entry.archived_at
+            || target.location.volume == source.location.volume
+        {
+            return Err(Error::Conflict(
+                "repair target differs from source identity or volume boundary".into(),
+            ));
+        }
+        entry.ticket_at(&source.location)?;
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {

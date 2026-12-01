@@ -63,6 +63,7 @@ impl Spool {
             request: request.clone(),
             destination: destination.clone(),
             ticket: ticket.clone(),
+            served: ticket.clone(),
         };
         let intent = receipts::load_intent(&files.delivery_intent)?;
         if let Some(intent) = &intent {
@@ -110,6 +111,7 @@ impl Spool {
         request: &Id,
         destination: &Id,
         ticket: &ReadTicket,
+        served: &ReadTicket,
         bytes: &[u8],
         fault: Fault,
     ) -> Result<Staged> {
@@ -117,15 +119,20 @@ impl Spool {
         let expected = Staged {
             request: request.clone(),
             ticket: ticket.clone(),
+            served: served.clone(),
         };
-        if bytes.len() as u64 != ticket.length || Digest::of(bytes) != ticket.digest {
+        if bytes.len() as u64 != served.length || Digest::of(bytes) != served.digest {
             return Err(Error::Corrupt(format!(
                 "cannot stage unverified bytes for {request}"
             )));
         }
         if let Some(existing) = receipts::load_stage(&files.stage_receipt)? {
-            require_expected(&existing, &expected, "staged receipt", request)?;
-            if !fs::matches(&files.staged, ticket.digest, ticket.length)? {
+            require_same_pinned(&existing, &expected, "staged receipt", request)?;
+            if !fs::matches(
+                &files.staged,
+                existing.ticket.digest,
+                existing.ticket.length,
+            )? {
                 return Err(Error::Corrupt(format!(
                     "published stage for {request} failed integrity check"
                 )));
@@ -154,9 +161,10 @@ impl Spool {
         let expected = Staged {
             request: request.clone(),
             ticket: ticket.clone(),
+            served: ticket.clone(),
         };
-        require_expected(&receipt, &expected, "staged receipt", request)?;
-        if !fs::matches(&files.staged, ticket.digest, ticket.length)? {
+        require_same_pinned(&receipt, &expected, "staged receipt", request)?;
+        if !fs::matches(&files.staged, receipt.ticket.digest, receipt.ticket.length)? {
             return Err(Error::Corrupt(format!(
                 "published stage for {request} failed integrity check"
             )));
@@ -172,10 +180,14 @@ impl Spool {
         fault: Fault,
     ) -> Result<Delivered> {
         let files = Files::new(self, request, destination);
+        let staged = self
+            .staged(request, destination, ticket)?
+            .ok_or_else(|| Error::Conflict(format!("request {request} is not staged")))?;
         let expected = Delivered {
             request: request.clone(),
             destination: destination.clone(),
             ticket: ticket.clone(),
+            served: staged.served.clone(),
         };
         if let Some(receipt) = receipts::load_delivery(&files.delivery_receipt)? {
             require_expected(&receipt, &expected, "delivery receipt", request)?;
@@ -192,15 +204,11 @@ impl Spool {
                     "delivery destination {destination} already exists"
                 )));
             }
-            self.staged(request, destination, ticket)?
-                .ok_or_else(|| Error::Conflict(format!("request {request} is not staged")))?;
             receipts::save_intent(&files.delivery_intent, &expected)?;
         }
         if fs::exists(&files.delivered)? {
             self.check_destination(&files, &expected)?;
         } else {
-            self.staged(request, destination, ticket)?
-                .ok_or_else(|| Error::Conflict(format!("request {request} is not staged")))?;
             copy_to_temp(&files, ticket)?;
             fault.check(Stop::DeliveryTemp)?;
             fs::rename(&files.delivery_temp, &files.delivered)?;
@@ -249,6 +257,12 @@ impl Spool {
         if archived.ticket_at(&receipt.ticket.location)? != receipt.ticket {
             return Err(Error::Corrupt(format!(
                 "delivery {request} differs from the archived generation"
+            )));
+        }
+        let served = archived.ticket_at(&receipt.served.location)?;
+        if served != receipt.served || served.asset != receipt.ticket.asset {
+            return Err(Error::Corrupt(format!(
+                "delivery {request} names a served placement outside its generation"
             )));
         }
         self.check_destination(&files, &receipt)?;
@@ -310,13 +324,25 @@ fn copy_to_temp(files: &Files, ticket: &ReadTicket) -> Result<()> {
     Ok(())
 }
 
-fn require_expected<T: PartialEq>(
-    actual: &T,
-    expected: &T,
+fn require_expected(
+    actual: &Delivered,
+    expected: &Delivered,
     kind: &str,
     request: &Id,
 ) -> Result<()> {
-    if actual != expected {
+    let same = actual.request == expected.request
+        && actual.destination == expected.destination
+        && actual.ticket == expected.ticket;
+    if !same {
+        return Err(Error::Corrupt(format!(
+            "{kind} identity differs for {request}"
+        )));
+    }
+    Ok(())
+}
+
+fn require_same_pinned(actual: &Staged, expected: &Staged, kind: &str, request: &Id) -> Result<()> {
+    if actual.request != expected.request || actual.ticket != expected.ticket {
         return Err(Error::Corrupt(format!(
             "{kind} identity differs for {request}"
         )));

@@ -43,6 +43,7 @@ pub(super) fn load(path: &Path) -> Result<Catalog> {
                     archived_at: wire::number(archived_at, "archive timestamp")?,
                     original,
                     moves: Vec::new(),
+                    replicas: Vec::new(),
                 };
                 match entries.entry(asset) {
                     MapEntry::Vacant(target) => {
@@ -56,15 +57,18 @@ pub(super) fn load(path: &Path) -> Result<Catalog> {
                     }
                 }
             }
-            "M" => {
+            "M" | "R" => {
                 let [key, generation, volume, offset, end, operation] = wire::fields(contents)?;
                 let asset = decode_asset(key, generation)?;
                 let entry = entries.get_mut(&asset).ok_or_else(|| {
                     Error::Corrupt(format!("move without archive identity for {asset}"))
                 })?;
-                entry
-                    .moves
-                    .push(decode_location(volume, offset, end, operation)?);
+                let placement = decode_location(volume, offset, end, operation)?;
+                if tag == "M" {
+                    entry.moves.push(placement);
+                } else {
+                    entry.replicas.push(placement);
+                }
             }
             _ => return Err(Error::Corrupt(format!("unknown catalog row {tag:?}"))),
         }
@@ -119,6 +123,20 @@ pub(super) fn save(path: &Path, catalog: &Catalog) -> Result<()> {
             writeln!(
                 body,
                 "M\t{}\t{}\t{}\t{}\t{}\t{}",
+                entry.asset.key,
+                entry.asset.generation,
+                loc.volume,
+                loc.offset,
+                loc.end,
+                placement.operation,
+            )
+            .expect("string write");
+        }
+        for placement in &entry.replicas {
+            let loc = &placement.location;
+            writeln!(
+                body,
+                "R\t{}\t{}\t{}\t{}\t{}\t{}",
                 entry.asset.key,
                 entry.asset.generation,
                 loc.volume,

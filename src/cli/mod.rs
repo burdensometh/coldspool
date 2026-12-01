@@ -41,6 +41,7 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   repair verify VOLUME [--trace]
   repair trim VOLUME
   repair rearchive OPERATION KEY GENERATION DESTINATION_VOLUME
+  repair replicate OPERATION KEY GENERATION DESTINATION_VOLUME
   repair receipt OPERATION
   repair retire-plan VOLUME
   repair retire VOLUME
@@ -421,12 +422,17 @@ fn repair(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
             args.finish()?;
             println!("trimmed\t{id}\tbytes={}", spool.trim_volume(&id)?);
         }
-        "rearchive" => {
+        "rearchive" | "replicate" => {
             let operation = args.parse("repair operation")?;
             let asset = Asset::new(args.parse("object key")?, args.parse("generation")?)?;
             let volume = args.parse("destination volume")?;
             args.finish()?;
-            output::repair_receipt(&spool.rearchive(&operation, &asset, &volume, fault)?);
+            let receipt = if action == "rearchive" {
+                spool.rearchive(&operation, &asset, &volume, fault)?
+            } else {
+                spool.replicate(&operation, &asset, &volume, fault)?
+            };
+            output::repair_receipt(&receipt);
         }
         "receipt" => {
             let operation = args.parse("repair operation")?;

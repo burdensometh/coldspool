@@ -27,11 +27,19 @@ A snapshot has an exact `COLD-SPOOL-…-V1` header line, tab-delimited rows with
 | `volumes/ID.watermark` | Volume ID, committed record count, committed data end and sealed end or a dash |
 | `volumes/ID.retired` | Logically retired volume ID |
 | `ingest/writer.v1` | Active writer volume ID |
-| `catalog/objects.v1` | Original rows tagged A with key, generation, tier, length, digest, archive epoch, volume, extent, and operation. Each following M row records a move with key, generation, volume, extent and operation |
-| `retrieve/requests.v1` | Request ID, sequence, destination, tier, state, attempts, key, generation, volume, extent, length, digest and optional failure detail |
-| `staging/REQUEST.v1` | Request ID and ticket. The payload is `staging/REQUEST.bin` |
-| `receipts/REQUEST.intent.v1` and `receipts/REQUEST.delivery.v1` | Request ID, destination ID and ticket |
-| `repair/OP.plan.v1` | Operation ID, tier, destination volume and archive epoch on the first row, followed by a source ticket |
-| `repair/OP.receipt.v1` | Operation ID and tier on the first row, followed by source and destination ticket rows |
+| `catalog/objects.v1` | Original rows tagged A with key, generation, tier, length, digest, archive epoch, volume, extent, and operation. Each following M row records a preferred-location move and each R row records an additional replica, both with key, generation, volume, extent and operation |
+| `retrieve/requests.v1` | Request ID, sequence, destination, tier, state, attempts, key, generation, volume, extent, length, digest and optional failure detail. The ticket stays pinned to its enqueue-time position even when staging falls back to another placement |
+| `staging/REQUEST.v1` | V2 snapshot: request ID, pinned ticket and the served ticket naming the volume and extent actually read. Legacy V1 snapshots hold request ID and one ticket, which is interpreted as both |
+| `receipts/REQUEST.intent.v1` and `receipts/REQUEST.delivery.v1` | V2 snapshots: request ID, destination ID, pinned ticket and served ticket. Legacy V1 snapshots hold request ID, destination ID and one ticket, interpreted as both |
+| `repair/OP.plan.v1` | V2 snapshot: operation ID, repair kind (`move` or `replica`), tier, destination volume and archive epoch on the first row, followed by a source ticket. Legacy V1 snapshots omit the kind and are interpreted as `move` |
+| `repair/OP.receipt.v1` | V2 snapshot: operation ID, repair kind and tier on the first row, followed by source and destination ticket rows. Legacy V1 snapshots omit the kind and are interpreted as `move` |
 
-Extent fields are start and exclusive end. A ticket comprises key, generation, volume, extent, length and digest. Text state uses lowercase tier names. Missing empty catalog and queue snapshots represent an archive with no such entries yet. In `scripts/v1-roundtrip.sh`, the native writer creates a sealed volume, rolls the active writer, stops with an uncommitted tail on the next volume, and leaves unfinished retrievals. The script copies that state and reopens the copy using fresh native processes.
+Extent fields are start and exclusive end. A ticket comprises key, generation, volume, extent, length and digest. Text state uses lowercase tier names. Missing empty catalog and queue snapshots represent an archive with no such entries yet.
+
+### Replicas and retrieval fallback
+
+A replica (catalog row `R`) is a second sealed placement of the same generation carrying the same digest and length. Creating one never allocates a generation and never changes the preferred placement, which remains the latest move (`M`) or the original (`A`). The destination copy has no read eligibility until its volume is sealed and its bytes have been read back against the source digest; only then is the catalog row and repair receipt published. Every earlier placement stays valid, so a generation can be read from more than one volume.
+
+Retrieval builds a read chain per generation: the preferred placement first, then each remaining sealed placement with duplicate extents removed. Staging tries positions in that order; a failed mount or read falls back only to another valid placement of the same generation. If every position fails, the request is marked failed and no staging bytes or stage receipt are published. The queued ticket remains pinned to the position captured at enqueue time, while V2 stage and delivery receipts additionally record the served ticket that identifies the volume and extent which actually supplied the bytes. Legacy V1 receipts without a served ticket are still accepted and treat their single ticket as both.
+
+In `scripts/v1-roundtrip.sh`, the native writer creates a sealed volume, rolls the active writer, stops with an uncommitted tail on the next volume, and leaves unfinished retrievals. The script copies that state and reopens the copy using fresh native processes.
