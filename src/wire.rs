@@ -110,6 +110,10 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.array()?))
     }
 
+    pub(crate) fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
     pub(crate) fn expect(&mut self, tag: &[u8]) -> Result<()> {
         if self.take(tag.len())? != tag {
             return Err(Error::Corrupt("unexpected media marker".into()));

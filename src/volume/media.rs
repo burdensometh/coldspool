@@ -1,6 +1,9 @@
 use super::{
     Layout, Location, MAX_VOLUME, MIN_VOLUME, Record, RecordKind, Watermark,
-    format::{Header, IndexEntry, decode_index, encode_index, encode_record, read_record},
+    format::{
+        Header, IndexEntry, IndexGeneration, decode_index, decode_segment_index,
+        encode_segment_index, encode_record, index_generation_of, read_record,
+    },
     seek,
 };
 use crate::{Asset, Digest, Error, Fault, Id, Result, Stop, Tier, fs, wire};
@@ -8,6 +11,7 @@ use std::{fs::File, io::Read, path::PathBuf};
 
 const MARK_HEADER: &str = "COLD-SPOOL-WATERMARK-V1";
 const RETIRED_HEADER: &str = "COLD-SPOOL-RETIRED-V1";
+const REINDEX_HEADER: &str = "COLD-SPOOL-REINDEX-V1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeState {
@@ -30,6 +34,7 @@ pub struct VolumeInfo {
     pub capacity: u64,
     pub physical_end: u64,
     pub watermark: Watermark,
+    pub reindex_pending: bool,
 }
 
 impl VolumeInfo {
@@ -200,7 +205,10 @@ impl Media {
                 header.capacity
             )));
         }
-        if watermark.sealed_end.is_some_and(|end| end != physical_end) {
+        // A reindex interrupted after the new watermark landed but before the
+        // media file was trimmed leaves the old index bytes as a readable tail.
+        let switch_pending = watermark.sealed_end.is_some() && self.reindex_intent(id)?;
+        if watermark.sealed_end.is_some_and(|end| end != physical_end) && !switch_pending {
             return Err(Error::Corrupt(format!(
                 "sealed volume {id} has an unexpected tail"
             )));
@@ -210,6 +218,7 @@ impl Media {
             capacity: header.capacity,
             physical_end,
             watermark,
+            reindex_pending: switch_pending,
         };
         Ok(OpenVolume { file, path, info })
     }
@@ -294,6 +303,7 @@ impl Media {
                 records: count,
                 data_end: offset,
                 sealed_end: None,
+                generation: IndexGeneration::V2,
             },
         )?;
         stats.metadata_updates += 1;
@@ -303,24 +313,35 @@ impl Media {
 
     pub(crate) fn seal(&self, id: &Id, fault: Fault) -> Result<(Vec<Record>, WriteStats)> {
         let mut opened = self.open_validated(id, true)?;
-        if opened.info.state() == VolumeState::Sealed {
+        if opened.info.state() == VolumeState::Sealed && !self.reindex_intent(id)? {
             return Ok((self.records(id)?, WriteStats::default()));
         }
         opened.require_writable()?;
         let scanned = opened.scan(None)?;
         let (records, entries): (Vec<Record>, Vec<IndexEntry>) = scanned.into_iter().unzip();
-        let new_index = encode_index(&entries, opened.info.watermark);
-        seek(
-            &mut opened.file,
-            &opened.path,
-            opened.info.watermark.data_end,
-        )?;
+        let watermark = opened.info.watermark;
+        let new_index = encode_segment_index(&entries, watermark)?;
+        if watermark.data_end + new_index.len() as u64 > opened.info.capacity {
+            return Err(Error::Capacity {
+                volume: id.to_string(),
+                needed: new_index.len() as u64,
+                available: opened
+                    .info
+                    .capacity
+                    .saturating_sub(watermark.data_end),
+            });
+        }
+        seek(&mut opened.file, &opened.path, watermark.data_end)?;
         fs::write(&mut opened.file, &opened.path, &new_index)?;
         fs::sync_file(&opened.file, &opened.path)?;
         fault.check(Stop::SealFooter)?;
-        let mut watermark = opened.info.watermark;
-        watermark.sealed_end = Some(watermark.data_end + new_index.len() as u64);
-        self.store_mark(id, watermark)?;
+        let sealed = Watermark {
+            records: watermark.records,
+            data_end: watermark.data_end,
+            sealed_end: Some(watermark.data_end + new_index.len() as u64),
+            generation: IndexGeneration::V2,
+        };
+        self.store_mark(id, sealed)?;
         fault.check(Stop::SealWatermark)?;
         Ok((
             records,
@@ -332,12 +353,98 @@ impl Media {
         ))
     }
 
+    /// Rewrite a sealed volume's absolute-coordinate v1 index as the compact
+    /// segment index. Frame bytes, absolute frame positions and every published
+    /// ticket stay unchanged; only the footer region is replaced. Callers verify
+    /// the catalog and outstanding tickets against `entries` before invoking.
+    pub(crate) fn reindex(
+        &self,
+        id: &Id,
+        fault: Fault,
+    ) -> Result<ReindexReceipt> {
+        let mut opened = self.open_validated(id, true)?;
+        if opened.info.state() != VolumeState::Sealed {
+            return Err(Error::Conflict(format!(
+                "open volume {id} must be sealed before its index is upgraded"
+            )));
+        }
+        let watermark = opened.info.watermark;
+
+        // Already compact: repeat runs are a no-op and keep the layout.
+        if watermark.generation == IndexGeneration::V2 && !opened.info.reindex_pending {
+            let index_len = watermark.committed_end() - watermark.data_end;
+            return Ok(ReindexReceipt {
+                volume: id.clone(),
+                generation: IndexGeneration::V2,
+                changed: false,
+                records: watermark.records,
+                old_index_bytes: index_len,
+                new_index_bytes: index_len,
+            });
+        }
+
+        // Re-read every frame, then confirm the currently effective index (v1 or
+        // a half-finished v2) resolves to the same absolute entries.
+        let scanned = opened.scan(None)?;
+        let entries: Vec<IndexEntry> = scanned.iter().map(|(_, entry)| entry.clone()).collect();
+        let effective = opened.index()?;
+        if effective != entries {
+            return Err(Error::Corrupt(format!(
+                "effective index on volume {id} disagrees with its frame area"
+            )));
+        }
+        let old_index_bytes = opened.info.physical_end - watermark.data_end;
+        let compact = encode_segment_index(&entries, watermark)?;
+        let new_index_bytes = compact.len() as u64;
+        if watermark.data_end + new_index_bytes > opened.info.capacity {
+            return Err(Error::Conflict(format!(
+                "segment index of {new_index_bytes} bytes does not fit volume {id} capacity"
+            )));
+        }
+
+        if !opened.info.reindex_pending {
+            self.place_intent(id)?;
+        }
+        fault.check(Stop::ReindexIntent)?;
+        seek(&mut opened.file, &opened.path, watermark.data_end)?;
+        fs::write(&mut opened.file, &opened.path, &compact)?;
+        fs::sync_file(&opened.file, &opened.path)?;
+        fault.check(Stop::ReindexFooter)?;
+        self.store_mark(
+            id,
+            Watermark {
+                records: watermark.records,
+                data_end: watermark.data_end,
+                sealed_end: Some(watermark.data_end + new_index_bytes),
+                generation: IndexGeneration::V2,
+            },
+        )?;
+        fault.check(Stop::ReindexWatermark)?;
+        opened
+            .file
+            .set_len(watermark.data_end + new_index_bytes)
+            .map_err(|error| Error::io("trim replaced index tail", &opened.path, error))?;
+        fs::sync_file(&opened.file, &opened.path)?;
+        self.clear_intent(id)?;
+        Ok(ReindexReceipt {
+            volume: id.clone(),
+            generation: IndexGeneration::V2,
+            changed: true,
+            records: watermark.records,
+            old_index_bytes,
+            new_index_bytes,
+        })
+    }
+
     pub(crate) fn trim_uncommitted(&self, id: &Id) -> Result<u64> {
         let mut opened = self.open_validated(id, true)?;
-        if opened.info.state() == VolumeState::Sealed {
+        if opened.info.state() == VolumeState::Sealed && !opened.info.reindex_pending {
             return Err(Error::Conflict(format!(
                 "sealed volume {id} cannot be trimmed"
             )));
+        }
+        if opened.info.state() == VolumeState::Sealed {
+            return Ok(0);
         }
         opened.scan(None)?;
         let extra = opened.info.extra_bytes();
@@ -353,9 +460,14 @@ impl Media {
 
     pub(crate) fn inspect_tail(&self, id: &Id) -> Result<TailSummary> {
         let mut volume = self.open_validated(id, false)?;
-        let start = volume.info.watermark.committed_end();
+        let mut start = volume.info.watermark.committed_end();
         let end = volume.info.physical_end;
-        if start == end {
+        // While a segment-index switch is pending, the committed end points at
+        // the new footer and the old v1 footer is simply ignored trailing bytes.
+        if volume.info.reindex_pending {
+            start = volume.info.watermark.data_end;
+        }
+        if start >= end {
             return Ok(TailSummary::default());
         }
         let mut tail = TailSummary {
@@ -383,20 +495,43 @@ impl Media {
     fn load_mark(&self, id: &Id) -> Result<Watermark> {
         let path = self.watermark_path(id);
         let row = wire::one_row(&path, MARK_HEADER)?;
-        let [volume, count, data_end, sealed_end] = wire::fields(&row)?;
+        let fields: Vec<&str> = row.split('\t').collect();
+        let (volume, count, data_end, sealed_end, generation) = match fields.as_slice() {
+            [volume, count, data_end, sealed_end] => {
+                (*volume, *count, *data_end, *sealed_end, IndexGeneration::V1)
+            }
+            [volume, count, data_end, sealed_end, generation] => {
+                let parsed = match *generation {
+                    "v1" => IndexGeneration::V1,
+                    "v2" => IndexGeneration::V2,
+                    _ => {
+                        return Err(Error::Corrupt(format!(
+                            "unknown index generation {generation:?} for {id}"
+                        )));
+                    }
+                };
+                (*volume, *count, *data_end, *sealed_end, parsed)
+            }
+            _ => {
+                return Err(Error::Corrupt(format!(
+                    "unexpected watermark field count for {id}"
+                )));
+            }
+        };
         if volume != id.as_str() {
             return Err(Error::Corrupt(format!(
                 "incorrect watermark identity for {id}"
             )));
         }
         Ok(Watermark {
-            records: wire::number(count, "record count")?,
+            records: wire::parsed(count, "record count")?,
             data_end: wire::number(data_end, "committed end")?,
             sealed_end: if sealed_end == "-" {
                 None
             } else {
                 Some(wire::number(sealed_end, "sealed end")?)
             },
+            generation,
         })
     }
 
@@ -404,14 +539,42 @@ impl Media {
         let end = watermark
             .sealed_end
             .map_or_else(|| "-".to_owned(), |value| value.to_string());
+        let generation = match watermark.generation {
+            IndexGeneration::V1 => "v1",
+            IndexGeneration::V2 => "v2",
+        };
         wire::store(
             &self.watermark_path(id),
             MARK_HEADER,
             &format!(
-                "{id}\t{}\t{}\t{end}\n",
+                "{id}\t{}\t{}\t{end}\t{generation}\n",
                 watermark.records, watermark.data_end
             ),
         )
+    }
+
+    fn intent_path(&self, id: &Id) -> PathBuf {
+        self.path.join(format!("{id}.reindex"))
+    }
+
+    fn reindex_intent(&self, id: &Id) -> Result<bool> {
+        match wire::one_row(&self.intent_path(id), REINDEX_HEADER) {
+            Ok(row) if row == id.as_str() => Ok(true),
+            Ok(_) => Err(Error::Corrupt(format!(
+                "reindex intent identity does not match volume {id}"
+            ))),
+            Err(error) if error.is_missing_file() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn place_intent(&self, id: &Id) -> Result<()> {
+        wire::store(&self.intent_path(id), REINDEX_HEADER, &format!("{id}\n"))
+    }
+
+    fn clear_intent(&self, id: &Id) -> Result<()> {
+        fs::remove_if_exists(&self.intent_path(id))?;
+        Ok(())
     }
 }
 
@@ -420,6 +583,16 @@ pub struct TailSummary {
     pub bytes: u64,
     pub complete_frames: u64,
     pub first_unclassified_offset: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReindexReceipt {
+    pub volume: Id,
+    pub generation: IndexGeneration,
+    pub changed: bool,
+    pub records: u64,
+    pub old_index_bytes: u64,
+    pub new_index_bytes: u64,
 }
 
 impl OpenVolume {
@@ -431,7 +604,25 @@ impl OpenVolume {
         seek(&mut self.file, &self.path, watermark.data_end)?;
         let mut bytes = vec![0u8; (end - watermark.data_end) as usize];
         fs::read_exact(&mut self.file, &self.path, &mut bytes)?;
-        decode_index(&bytes, watermark)
+        let parsed = match index_generation_of(&bytes) {
+            Some(IndexGeneration::V1) => decode_index(&bytes, watermark).map(Some),
+            Some(IndexGeneration::V2) => decode_segment_index(&bytes, watermark).map(Some),
+            None => Ok(None),
+        };
+        match parsed {
+            Ok(Some(entries)) => Ok(entries),
+            // A reindex can leave a half-written segment index in place. The
+            // frame area is the source of truth, so rebuild absolute positions
+            // from it; a later reindex retries the compact footer.
+            Ok(None) | Err(Error::Corrupt(_)) if self.info.reindex_pending => {
+                self.scan(None).map(|items| items.into_iter().map(|(_, entry)| entry).collect())
+            }
+            Ok(None) => Err(Error::Corrupt(format!(
+                "volume {} carries an unrecognized index marker",
+                self.info.id
+            ))),
+            Err(error) => Err(error),
+        }
     }
 
     fn require_writable(&self) -> Result<()> {

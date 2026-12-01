@@ -2,7 +2,7 @@ use coldspool::{
     Asset, Config, Digest, Error, Fault, Id, Spool, Stop, Tier,
     ingest::Input,
     retrieve::State,
-    volume::{Drive, Layout, VolumeState},
+    volume::{Drive, IndexGeneration, Layout, VolumeState},
 };
 use std::{
     fs::{self, OpenOptions},
@@ -180,7 +180,11 @@ fn exact_capacity_accounts_for_footer_and_never_splits_a_batch() {
     spool.seal_archive(&volume, normal()).unwrap();
     let info = spool.media().info(&volume).unwrap();
     assert_eq!(info.state(), VolumeState::Sealed);
-    assert_eq!(info.physical_end, capacity);
+    // The capacity reservation covers the worst-case footer; the compact
+    // segment index actually seals with a smaller footer.
+    assert!(info.physical_end < capacity);
+    assert_eq!(info.physical_end, info.watermark.committed_end());
+    assert_eq!(info.watermark.data_end, Layout::HEADER_BYTES + width);
 }
 
 #[test]
@@ -505,4 +509,220 @@ fn competing_open_is_rejected_until_lock_holder_exits() {
     assert!(matches!(Spool::open(&root.0), Err(Error::Busy)));
     drop(spool);
     assert!(Spool::open(&root.0).is_ok());
+}
+
+/// Seal with the current writer, then rewrite the media footer back into the
+/// legacy absolute-coordinate v1 layout so the archive looks native v1.
+fn rewrite_footer_as_v1(spool: &Spool, volume: &Id) {
+    coldspool::volume::test_support::seal_as_v1(spool, volume);
+}
+
+#[test]
+fn native_v1_volume_mounts_and_delivers_through_its_original_tickets() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = sealed(&spool, &[input("a", b"one"), input("b", b"two")]);
+    let catalog_before = spool.catalog().unwrap();
+    let ticket = catalog_before.latest(&id("a")).unwrap().ticket();
+    rewrite_footer_as_v1(&spool, &volume);
+    drop(spool);
+
+    let spool = root.reopen();
+    let info = spool.media().info(&volume).unwrap();
+    assert_eq!(info.watermark.generation, IndexGeneration::V1);
+    assert_eq!(
+        spool.media().records(&volume).unwrap().len(),
+        2
+    );
+    let catalog = spool.catalog().unwrap();
+    assert_eq!(catalog.latest(&id("a")).unwrap().ticket(), ticket);
+    let mut drive = Drive::new(id("drive"));
+    drive.mount(&spool.media(), &volume).unwrap();
+    assert_eq!(drive.read(&ticket).unwrap(), b"one");
+    assert_eq!(
+        drive
+            .read(&catalog.latest(&id("b")).unwrap().ticket())
+            .unwrap(),
+        b"two"
+    );
+    // Repeat reindex on an already-compact volume is a no-op.
+    let once = spool.reindex_volume(&volume, normal()).unwrap();
+    assert!(once.changed);
+    assert!(once.new_index_bytes < once.old_index_bytes);
+    let again = spool.reindex_volume(&volume, normal()).unwrap();
+    assert!(!again.changed);
+    assert_eq!(again.old_index_bytes, again.new_index_bytes);
+    drop(spool);
+
+    let spool = root.reopen();
+    let info = spool.media().info(&volume).unwrap();
+    assert_eq!(info.watermark.generation, IndexGeneration::V2);
+    assert_eq!(info.physical_end, info.watermark.committed_end());
+    let mut drive = Drive::new(id("drive"));
+    drive.mount(&spool.media(), &volume).unwrap();
+    assert_eq!(drive.read(&ticket).unwrap(), b"one");
+}
+
+#[test]
+fn reindex_preserves_every_absolute_position_and_serves_spanning_segments() {
+    let root = Root::new();
+    let spool = root.init();
+    // More than one 256-frame segment, crossing a segment boundary.
+    let objects: Vec<Input> = (0..260)
+        .map(|index| input(&format!("k{index:03}"), format!("payload-{index}").as_bytes()))
+        .collect();
+    let volume = sealed(&spool, &objects);
+    let before: Vec<_> = spool
+        .media()
+        .records(&volume)
+        .unwrap()
+        .into_iter()
+        .map(|record| (record.location.clone(), record.digest.clone()))
+        .collect();
+    let catalog = spool.catalog().unwrap();
+    let boundary_ticket = catalog.latest(&id("k255")).unwrap().ticket();
+    let next_ticket = catalog.latest(&id("k256")).unwrap().ticket();
+    assert_eq!(boundary_ticket.location.end, next_ticket.location.offset);
+    spool.reindex_volume(&volume, normal()).unwrap();
+    drop(spool);
+
+    let spool = root.reopen();
+    let after: Vec<_> = spool
+        .media()
+        .records(&volume)
+        .unwrap()
+        .into_iter()
+        .map(|record| (record.location.clone(), record.digest.clone()))
+        .collect();
+    assert_eq!(before, after);
+    let info = spool.media().info(&volume).unwrap();
+    assert_eq!(info.watermark.generation, IndexGeneration::V2);
+    assert_eq!(info.watermark.records, 260);
+    let mut drive = Drive::new(id("drive"));
+    drive.mount(&spool.media(), &volume).unwrap();
+    assert_eq!(drive.read(&boundary_ticket).unwrap(), b"payload-255");
+    assert_eq!(drive.read(&next_ticket).unwrap(), b"payload-256");
+    let first = spool.catalog().unwrap().latest(&id("k000")).unwrap().ticket();
+    assert_eq!(drive.read(&first).unwrap(), b"payload-0");
+    spool.verify_volume(&volume).unwrap();
+}
+
+#[test]
+fn segment_index_is_smaller_than_the_absolute_v1_index_on_long_volumes() {
+    let root = Root::new();
+    let spool = root.init();
+    let objects: Vec<Input> = (0..600)
+        .map(|index| input(&format!("k{index:03}"), format!("v{index}").as_bytes()))
+        .collect();
+    let volume = sealed(&spool, &objects);
+    let info = spool.media().info(&volume).unwrap();
+    let v2_size = info.watermark.committed_end() - info.watermark.data_end;
+    let v1_size = Layout::v1_seal_bytes(info.watermark.records);
+    assert!(v2_size < v1_size, "v2 {v2_size} should beat v1 {v1_size}");
+}
+
+#[test]
+fn reindex_keeps_serving_with_either_index_after_every_crash_boundary() {
+    let objects: Vec<Input> = (0..270)
+        .map(|index| input(&format!("k{index:03}"), format!("p{index}").as_bytes()))
+        .collect();
+    for stop in [
+        Stop::ReindexIntent,
+        Stop::ReindexFooter,
+        Stop::ReindexWatermark,
+    ] {
+        let root = Root::new();
+        let spool = root.init();
+        let volume = sealed(&spool, &objects);
+        rewrite_footer_as_v1(&spool, &volume);
+        spool
+            .enqueue(&id("req"), &id("k001"), &id("out"), None)
+            .unwrap();
+        drop(spool);
+
+        let spool = root.reopen();
+        let ticket = spool.request(&id("req")).unwrap().ticket;
+        let interrupted = spool.reindex_volume(&volume, fault(stop));
+        assert!(matches!(interrupted, Err(Error::Interrupted(actual)) if actual == stop));
+        drop(spool);
+
+        // A fresh process can still satisfy the original ticket mid-switch.
+        let spool = root.reopen();
+        let mut drive = Drive::new(id("drive"));
+        drive.mount(&spool.media(), &volume).unwrap();
+        assert_eq!(drive.read(&ticket).unwrap(), b"p1");
+        drop(drive);
+        // The interrupted switch is reported as a recoverable boundary, never
+        // an inconsistent archive, and verification still passes.
+        let audit = spool.audit_archive().unwrap();
+        assert_eq!(audit.inconsistent(), 0);
+        spool.verify_volume(&volume).unwrap();
+
+        // Resuming the same volume completes the upgrade and remains repeatable.
+        let finished = spool.reindex_volume(&volume, normal()).unwrap();
+        assert_eq!(finished.generation, IndexGeneration::V2);
+        let mut drive = Drive::new(id("drive"));
+        drive.mount(&spool.media(), &volume).unwrap();
+        assert_eq!(drive.read(&ticket).unwrap(), b"p1");
+        let again = spool.reindex_volume(&volume, normal()).unwrap();
+        assert!(!again.changed);
+    }
+}
+
+#[test]
+fn reindex_refuses_and_keeps_v1_when_a_registered_position_is_the_wrong_generation() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = sealed(&spool, &[input("a", b"first"), input("b", b"second")]);
+    rewrite_footer_as_v1(&spool, &volume);
+    // Corrupt the frame header digest region of the second frame so the frame
+    // area and the legacy index disagree about that registered position.
+    let records = spool.media().records(&volume).unwrap();
+    let target = records[1].location.offset;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(spool.media().media_path(&volume))
+        .unwrap();
+    file.seek(SeekFrom::Start(target + 4)).unwrap();
+    file.write_all(&[0xff, 0xff]).unwrap();
+    file.sync_all().unwrap();
+    drop(spool);
+
+    let spool = root.reopen();
+    let info = spool.media().info(&volume).unwrap();
+    assert_eq!(info.watermark.generation, IndexGeneration::V1);
+    let result = spool.reindex_volume(&volume, normal());
+    assert!(matches!(result, Err(Error::Corrupt(_))));
+    // The old layout is retained and still structurally present.
+    let reopened = spool.media().info(&volume).unwrap();
+    assert_eq!(reopened.watermark.generation, IndexGeneration::V1);
+    assert_eq!(reopened.physical_end, reopened.watermark.committed_end());
+}
+
+#[test]
+fn new_sealed_volumes_use_the_segment_layout_directly() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = sealed(&spool, &[input("a", b"one"), input("b", b"two")]);
+    let info = spool.media().info(&volume).unwrap();
+    assert_eq!(info.watermark.generation, IndexGeneration::V2);
+    assert_eq!(info.physical_end, info.watermark.committed_end());
+    let ticket = spool.catalog().unwrap().latest(&id("a")).unwrap().ticket();
+    let mut drive = Drive::new(id("drive"));
+    drive.mount(&spool.media(), &volume).unwrap();
+    assert_eq!(drive.read(&ticket).unwrap(), b"one");
+}
+
+#[test]
+fn empty_volume_seals_with_the_segment_layout() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "empty", None);
+    spool.seal_archive(&volume, normal()).unwrap();
+    let info = spool.media().info(&volume).unwrap();
+    assert_eq!(info.watermark.generation, IndexGeneration::V2);
+    assert_eq!(info.watermark.records, 0);
+    assert_eq!(info.physical_end, info.watermark.committed_end());
+    let again = spool.reindex_volume(&volume, normal()).unwrap();
+    assert!(!again.changed);
 }

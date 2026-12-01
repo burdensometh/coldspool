@@ -3,10 +3,12 @@ mod format;
 mod media;
 mod trace;
 
+pub mod test_support;
+
 pub use drive::{Drive, ReadTicket};
-pub use format::{Layout, Location, Record, RecordKind, Watermark};
+pub use format::{IndexGeneration, Layout, Location, Record, RecordKind, Watermark};
 pub(crate) use media::NewRecord;
-pub use media::{Media, TailSummary, VolumeInfo, VolumeState, WriteStats};
+pub use media::{Media, ReindexReceipt, TailSummary, VolumeInfo, VolumeState, WriteStats};
 pub use trace::{Event, Metrics, Trace};
 
 use crate::{Error, Result};

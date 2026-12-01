@@ -18,6 +18,7 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   volume list
   volume inspect ID
   volume seal ID
+  volume reindex ID
   volume roll CURRENT NEXT [--capacity BYTES]
   archive VOLUME BATCH [--tier rush|standard|bulk] [--at EPOCH] KEY=FILE ...
   archive-receipt VOLUME BATCH
@@ -165,6 +166,11 @@ fn volume(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
             let id = args.parse("volume id")?;
             args.finish()?;
             output::seal(&spool.seal_archive(&id, fault)?);
+        }
+        "reindex" => {
+            let id = args.parse("volume id")?;
+            args.finish()?;
+            output::reindex(&spool.reindex_volume(&id, fault)?);
         }
         "roll" => {
             let capacity = args.option("--capacity")?;

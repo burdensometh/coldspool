@@ -10,7 +10,7 @@ use coldspool::{
 
 pub(super) fn volume(info: &VolumeInfo) -> Result<()> {
     println!(
-        "volume\t{}\t{}\tcapacity={}\trecords={}\tdata_end={}\tcommitted_end={}\tphysical_end={}\tavailable={}",
+        "volume\t{}\t{}\tcapacity={}\trecords={}\tdata_end={}\tcommitted_end={}\tphysical_end={}\tavailable={}\tindex={:?}",
         info.id,
         info.state(),
         info.capacity,
@@ -19,6 +19,7 @@ pub(super) fn volume(info: &VolumeInfo) -> Result<()> {
         info.watermark.committed_end(),
         info.physical_end,
         info.available()?,
+        info.watermark.generation,
     );
     Ok(())
 }
@@ -62,6 +63,18 @@ pub(super) fn seal(receipt: &SealReceipt) {
         receipt.newly_published,
         receipt.writes.media_syncs,
         receipt.writes.metadata_updates,
+    );
+}
+
+pub(super) fn reindex(receipt: &coldspool::volume::ReindexReceipt) {
+    println!(
+        "reindexed\t{}\tgeneration={:?}\tchanged={}\trecords={}\told_index_bytes={}\tnew_index_bytes={}",
+        receipt.volume,
+        receipt.generation,
+        receipt.changed,
+        receipt.records,
+        receipt.old_index_bytes,
+        receipt.new_index_bytes,
     );
 }
 

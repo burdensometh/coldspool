@@ -2,7 +2,8 @@ mod audit;
 mod journal;
 
 use crate::volume::{
-    Drive, NewRecord, ReadTicket, Record, RecordKind, TailSummary, Trace, VolumeInfo, VolumeState,
+    Drive, NewRecord, ReadTicket, Record, RecordKind, ReindexReceipt, TailSummary, Trace,
+    VolumeInfo, VolumeState,
 };
 use crate::{Asset, Error, Fault, Id, Result, Spool, Stop, fs};
 use std::collections::BTreeSet;
@@ -107,6 +108,73 @@ impl Spool {
 
     pub fn trim_volume(&self, id: &Id) -> Result<u64> {
         self.media().trim_uncommitted(id)
+    }
+
+    /// Upgrade one sealed volume to the compact segment index. Every registered
+    /// position for the volume — catalog placements, queued retrieval tickets
+    /// and unfinished repair plan sources — must resolve to the same frame
+    /// identity on the current index. Any wrong-generation registration aborts
+    /// the switch and leaves the previous layout byte-for-byte in place.
+    pub fn reindex_volume(&self, id: &Id, fault: Fault) -> Result<ReindexReceipt> {
+        let catalog = self.catalog()?;
+        self.verify_reindex_registrations(id, &catalog)?;
+        self.media().reindex(id, fault)
+    }
+
+    fn verify_reindex_registrations(
+        &self,
+        id: &Id,
+        catalog: &crate::catalog::Catalog,
+    ) -> Result<()> {
+        let media = self.media();
+        let records = media.records(id)?;
+        let by_offset: std::collections::BTreeMap<u64, &Record> = records
+            .iter()
+            .map(|record| (record.location.offset, record))
+            .collect();
+
+        let check = |ticket: &ReadTicket, subject: &str| -> Result<()> {
+            let Some(record) = by_offset.get(&ticket.location.offset) else {
+                return Err(Error::Corrupt(format!(
+                    "reindex refused: {subject} pins unregistered position {} on volume {id}",
+                    ticket.location
+                )));
+            };
+            if record.location != ticket.location
+                || record.asset != ticket.asset
+                || record.digest != ticket.digest
+                || record.length != ticket.length
+            {
+                return Err(Error::Corrupt(format!(
+                    "reindex refused: {subject} ticket {} is the wrong generation on volume {id}",
+                    ticket.location
+                )));
+            }
+            Ok(())
+        };
+
+        for entry in catalog.entries() {
+            for placement in entry
+                .placements()
+                .filter(|placement| placement.location.volume == *id)
+            {
+                check(&entry.ticket_at(&placement.location)?, &entry.asset.to_string())?;
+            }
+        }
+        for request in self.requests()? {
+            if request.ticket.location.volume == *id {
+                check(&request.ticket, &format!("request {}", request.id))?;
+            }
+        }
+        for plan in self.unfinished_repairs()? {
+            if plan.source.location.volume == *id {
+                check(
+                    &plan.source,
+                    &format!("repair plan {}", plan.operation),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn verify_volume(&self, id: &Id) -> Result<Verification> {
