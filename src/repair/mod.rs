@@ -1,6 +1,7 @@
 mod audit;
 mod journal;
 
+use crate::catalog::ReconcileOutcome;
 use crate::volume::{
     Drive, NewRecord, ReadTicket, Record, RecordKind, TailSummary, Trace, VolumeInfo, VolumeState,
 };
@@ -17,6 +18,21 @@ pub struct Inspection {
     pub unpublished_records: usize,
     pub tail: TailSummary,
     pub retired: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconcileRecord {
+    pub asset: Asset,
+    pub location: crate::volume::Location,
+}
+
+#[derive(Debug)]
+pub struct Reconciliation {
+    pub published: Vec<ReconcileRecord>,
+    pub already_present: Vec<ReconcileRecord>,
+    pub conflicts: Vec<Finding>,
+    pub pending: Vec<Id>,
+    pub volumes: usize,
 }
 
 #[derive(Debug)]
@@ -107,6 +123,85 @@ impl Spool {
 
     pub fn trim_volume(&self, id: &Id) -> Result<u64> {
         self.media().trim_uncommitted(id)
+    }
+
+    /// Reconcile sealed volumes into the archive catalog after a reopen. Each sealed volume whose
+    /// index agrees with its records is read once and its original archives are admitted at their
+    /// recorded extents, in one catalog publication. Volumes that are not sealed (empty writers,
+    /// open writers, and volumes with only trailing bytes) stay pending. A record whose identity
+    /// already resolves to a different location is reported as a conflict; the existing catalog
+    /// entry is preserved and no second location is added. Repeated reconciliation adds neither a
+    /// generation nor a duplicate placement, and existing older generations are left in place so
+    /// default retrieval still prefers the newer one.
+    pub fn reconcile_archive(&self, fault: Fault) -> Result<Reconciliation> {
+        let media = self.media();
+        let mut catalog = self.catalog()?;
+        let mut report = Reconciliation {
+            published: Vec::new(),
+            already_present: Vec::new(),
+            conflicts: Vec::new(),
+            pending: Vec::new(),
+            volumes: 0,
+        };
+        let mut added = false;
+        for id in media.volume_ids()? {
+            report.volumes += 1;
+            let info = match media.info(&id) {
+                Ok(info) => info,
+                Err(error) => {
+                    report.conflicts.push(Finding {
+                        severity: Severity::Inconsistent,
+                        kind: FindingKind::VolumeUnreadable,
+                        subject: id,
+                        detail: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if info.state() != VolumeState::Sealed {
+                report.pending.push(id);
+                continue;
+            }
+            let records = match media.records(&id) {
+                Ok(records) => records,
+                Err(error) => {
+                    report.conflicts.push(Finding {
+                        severity: Severity::Inconsistent,
+                        kind: FindingKind::VolumeUnreadable,
+                        subject: id,
+                        detail: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            for record in records {
+                if record.kind != RecordKind::Archive {
+                    continue;
+                }
+                let item = ReconcileRecord {
+                    asset: record.asset.clone(),
+                    location: record.location.clone(),
+                };
+                match catalog.reconcile_record(&record)? {
+                    ReconcileOutcome::Added => {
+                        report.published.push(item);
+                        added = true;
+                    }
+                    ReconcileOutcome::Existing => report.already_present.push(item),
+                    ReconcileOutcome::Conflict(detail) => report.conflicts.push(Finding {
+                        severity: Severity::Inconsistent,
+                        kind: FindingKind::PlacementMismatch,
+                        subject: record.asset.key.clone(),
+                        detail,
+                    }),
+                }
+            }
+        }
+        if added {
+            self.store_catalog(&catalog)?;
+        }
+        fault.check(Stop::CatalogPublish)?;
+        Ok(report)
     }
 
     pub fn verify_volume(&self, id: &Id) -> Result<Verification> {

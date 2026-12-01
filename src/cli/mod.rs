@@ -38,6 +38,7 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   retrieve reclaim REQUEST
   repair inventory
   repair audit
+  repair reconcile
   repair verify VOLUME [--trace]
   repair trim VOLUME
   repair rearchive OPERATION KEY GENERATION DESTINATION_VOLUME
@@ -395,6 +396,36 @@ fn repair(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
                 println!("issue\t{issue}");
             }
             if !inventory.issues.is_empty() {
+                return Ok(1);
+            }
+        }
+        "reconcile" => {
+            args.finish()?;
+            let report = spool.reconcile_archive(fault)?;
+            println!(
+                "reconcile\tvolumes={}\tpublished={}\talready_present={}\tconflicts={}\tpending={}",
+                report.volumes,
+                report.published.len(),
+                report.already_present.len(),
+                report.conflicts.len(),
+                report.pending.len(),
+            );
+            for item in &report.published {
+                println!("published\t{}\t{}", item.asset, item.location);
+            }
+            for item in &report.already_present {
+                println!("present\t{}\t{}", item.asset, item.location);
+            }
+            for finding in &report.conflicts {
+                println!(
+                    "conflict\t{}\t{}\t{}\t{}",
+                    finding.severity, finding.kind, finding.subject, finding.detail
+                );
+            }
+            for id in &report.pending {
+                println!("pending\t{id}");
+            }
+            if !report.conflicts.is_empty() {
                 return Ok(1);
             }
         }

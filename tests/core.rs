@@ -506,3 +506,188 @@ fn competing_open_is_rejected_until_lock_holder_exits() {
     drop(spool);
     assert!(Spool::open(&root.0).is_ok());
 }
+
+#[test]
+fn reconcile_publishes_a_sealed_volume_whose_catalog_was_never_updated() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    let objects = [input("a", b"one"), input("b", b"two")];
+    append(&spool, &volume, "batch", &objects);
+    // Sealing writes the footer and watermark, then publishes the catalog. A crash after the
+    // watermark lands leaves sealed media whose records are not yet catalogued.
+    assert!(matches!(
+        spool.seal_archive(&volume, fault(Stop::SealWatermark)),
+        Err(Error::Interrupted(Stop::SealWatermark))
+    ));
+    assert_eq!(
+        spool.media().info(&volume).unwrap().state(),
+        VolumeState::Sealed
+    );
+    assert!(spool.catalog().unwrap().latest(&id("a")).is_err());
+    drop(spool);
+
+    let spool = root.reopen();
+    let report = spool.reconcile_archive(normal()).unwrap();
+    assert_eq!(report.volumes, 1);
+    assert_eq!(report.published.len(), 2);
+    assert!(report.already_present.is_empty());
+    assert!(report.conflicts.is_empty());
+    assert!(report.pending.is_empty());
+    let catalog = spool.catalog().unwrap();
+    assert_eq!(catalog.latest(&id("a")).unwrap().asset.generation, 1);
+    let entry = catalog.latest(&id("b")).unwrap();
+    assert_eq!(entry.original.location.volume, volume);
+
+    // The backfilled records are immediately retrievable through the sealed index.
+    spool.enqueue(&id("r"), &id("a"), &id("out"), None).unwrap();
+    let batch = spool.stage_pending(1, normal()).unwrap();
+    assert_eq!(batch.results[0].state, State::Staged);
+    spool.deliver(&id("r"), normal()).unwrap();
+    assert_eq!(fs::read(spool.delivery_path(&id("out"))).unwrap(), b"one");
+}
+
+#[test]
+fn reconcile_leaves_unsealed_tails_pending_and_is_idempotent() {
+    let root = Root::new();
+    let spool = root.init();
+    let first = writer(&spool, "first", None);
+    append(&spool, &first, "one", &[input("a", b"kept")]);
+    spool.seal_archive(&first, normal()).unwrap();
+    // Roll to a second writer, then leave an uncommitted tail: only the trailing bytes exist and
+    // the frame was never sealed, so it must remain pending rather than become visible.
+    let second = id("second");
+    spool.roll_volume(&first, &second, None, normal()).unwrap();
+    assert!(matches!(
+        spool.archive_batch(
+            &second,
+            &id("tail"),
+            &[input("b", b"tail")],
+            fault(Stop::AppendBody)
+        ),
+        Err(Error::Interrupted(Stop::AppendBody))
+    ));
+    drop(spool);
+
+    let spool = root.reopen();
+    let first_pass = spool.reconcile_archive(normal()).unwrap();
+    assert!(first_pass.published.is_empty());
+    assert_eq!(first_pass.already_present.len(), 1);
+    assert_eq!(first_pass.pending, [second.clone()]);
+    assert!(spool.catalog().unwrap().latest(&id("b")).is_err());
+
+    let second_pass = spool.reconcile_archive(normal()).unwrap();
+    assert!(second_pass.published.is_empty());
+    assert!(second_pass.conflicts.is_empty());
+    assert_eq!(second_pass.already_present.len(), 1);
+    assert_eq!(second_pass.pending, [second.clone()]);
+    assert_eq!(spool.catalog().unwrap().entries().count(), 1);
+
+    // Repeating reconciliation never advances a generation or adds a duplicate placement.
+    let entry = spool.catalog().unwrap().latest(&id("a")).unwrap().clone();
+    assert_eq!(entry.moves.len(), 0);
+    assert_eq!(spool.media().info(&second).unwrap().watermark.records, 0);
+}
+
+#[test]
+fn reconcile_keeps_the_existing_location_on_a_same_generation_conflict() {
+    let root = Root::new();
+    let spool = root.init();
+    let first = sealed(&spool, &[input("a", b"original")]);
+    // Foreign sealed media at a second position carries the same object and generation. This is
+    // what a divergent or manual placement looks like to the catalog.
+    let second = id("second");
+    clone_volume_as(&spool, &first, &second);
+    drop(spool);
+
+    let spool = root.reopen();
+    let report = spool.reconcile_archive(normal()).unwrap();
+    assert_eq!(report.conflicts.len(), 1);
+    let finding = &report.conflicts[0];
+    assert_eq!(
+        finding.kind,
+        coldspool::repair::FindingKind::PlacementMismatch
+    );
+    assert_eq!(finding.subject, id("a"));
+    assert!(report.published.is_empty());
+    let catalog = spool.catalog().unwrap();
+    let entry = catalog.latest(&id("a")).unwrap();
+    assert_eq!(entry.original.location.volume, first);
+    assert!(entry.moves.is_empty());
+    // The original directory entry is preserved, so a retrieval still reads the known location.
+    spool.enqueue(&id("r"), &id("a"), &id("out"), None).unwrap();
+    spool.stage_pending(1, normal()).unwrap();
+    assert_eq!(
+        spool.request(&id("r")).unwrap().ticket.location.volume,
+        first
+    );
+}
+
+fn clone_volume_as(spool: &Spool, from: &Id, to: &Id) {
+    let media = spool.media();
+    let source = fs::read(media.media_path(from)).unwrap();
+    assert_eq!(&source[..8], b"CSPVOL01");
+    let capacity = u64::from_le_bytes(source[73..81].try_into().unwrap());
+    let mut header = Vec::new();
+    header.extend_from_slice(b"CSPVOL01");
+    header.push(to.as_str().len() as u8);
+    header.extend_from_slice(to.as_str().as_bytes());
+    header.resize(73, 0);
+    header.extend_from_slice(&capacity.to_le_bytes());
+    header.extend_from_slice(&Digest::of(&header).0);
+    assert_eq!(header.len() as u64, Layout::HEADER_BYTES);
+    let mut bytes = header;
+    bytes.extend_from_slice(&source[Layout::HEADER_BYTES as usize..]);
+    fs::write(media.media_path(to), &bytes).unwrap();
+
+    let info = media.info(from).unwrap();
+    let sealed_end = info.watermark.sealed_end.unwrap();
+    let prefix = format!(
+        "COLD-SPOOL-WATERMARK-V1\n{to}\t{}\t{}\t{}\n",
+        info.watermark.records, info.watermark.data_end, sealed_end
+    );
+    let digest = Digest::of(prefix.as_bytes());
+    fs::write(
+        media.watermark_path(to),
+        format!("{prefix}SHA256\t{digest}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn reconcile_keeps_a_newer_generation_as_the_default_retrieval_target() {
+    let root = Root::new();
+    let spool = root.init();
+    let first = sealed(&spool, &[input("a", b"old")]);
+    let second = id("second");
+    spool.roll_volume(&first, &second, None, normal()).unwrap();
+    append(&spool, &second, "two", &[input("a", b"new")]);
+    // Seal the newer generation but stop before its catalog publication.
+    assert!(matches!(
+        spool.seal_archive(&second, fault(Stop::SealWatermark)),
+        Err(Error::Interrupted(Stop::SealWatermark))
+    ));
+    drop(spool);
+
+    let spool = root.reopen();
+    assert_eq!(
+        spool
+            .catalog()
+            .unwrap()
+            .latest(&id("a"))
+            .unwrap()
+            .asset
+            .generation,
+        1
+    );
+    let report = spool.reconcile_archive(normal()).unwrap();
+    assert_eq!(report.published.len(), 1);
+    let newer = report.published[0].clone();
+    assert_eq!(newer.asset.generation, 2);
+    spool.enqueue(&id("r"), &id("a"), &id("out"), None).unwrap();
+    spool.stage_pending(1, normal()).unwrap();
+    spool.deliver(&id("r"), normal()).unwrap();
+    assert_eq!(fs::read(spool.delivery_path(&id("out"))).unwrap(), b"new");
+    // The reconciled default points at the newer generation, not the backfilled older one.
+    assert_eq!(spool.request(&id("r")).unwrap().ticket.asset.generation, 2);
+}

@@ -71,6 +71,12 @@ pub struct Catalog {
     entries: BTreeMap<Asset, Entry>,
 }
 
+pub(crate) enum ReconcileOutcome {
+    Added,
+    Existing,
+    Conflict(String),
+}
+
 impl Catalog {
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.values()
@@ -136,32 +142,56 @@ impl Catalog {
                     record.location
                 )));
             }
-            if self.contains_record(record) {
-                continue;
+            if let ReconcileOutcome::Added = self.reconcile_record(record)? {
+                added += 1;
             }
-            if self.entries.contains_key(&record.asset) {
-                return Err(Error::Conflict(format!(
-                    "another active archive identity exists for {}",
-                    record.asset
-                )));
-            }
-            let entry = Entry {
-                asset: record.asset.clone(),
-                tier: record.tier,
-                digest: record.digest,
-                length: record.length,
-                archived_at: record.archived_at,
-                original: Placement {
-                    location: record.location.clone(),
-                    operation: record.operation.clone(),
-                },
-                moves: Vec::new(),
-            };
-            self.entries.insert(entry.asset.clone(), entry);
-            added += 1;
         }
-        self.validate()?;
         Ok(added)
+    }
+
+    /// Admit one sealed original record at its recorded position. A record that is already known
+    /// is left untouched, and a different active archive under the same identity is reported as a
+    /// conflict instead of replacing the existing entry.
+    pub(crate) fn reconcile_record(&mut self, record: &Record) -> Result<ReconcileOutcome> {
+        if record.kind != RecordKind::Archive {
+            return Err(Error::Conflict(format!(
+                "copy {} requires a repair receipt",
+                record.location
+            )));
+        }
+        if self.contains_record(record) {
+            return Ok(ReconcileOutcome::Existing);
+        }
+        if let Some(entry) = self.entries.get(&record.asset) {
+            let location = &entry.original.location;
+            let detail = if entry.digest != record.digest || entry.length != record.length {
+                format!(
+                    "{} already archived with a different digest or length, not {}",
+                    record.asset, record.location
+                )
+            } else {
+                format!(
+                    "{} already archived at {location}, not {}",
+                    record.asset, record.location
+                )
+            };
+            return Ok(ReconcileOutcome::Conflict(detail));
+        }
+        let entry = Entry {
+            asset: record.asset.clone(),
+            tier: record.tier,
+            digest: record.digest,
+            length: record.length,
+            archived_at: record.archived_at,
+            original: Placement {
+                location: record.location.clone(),
+                operation: record.operation.clone(),
+            },
+            moves: Vec::new(),
+        };
+        self.entries.insert(entry.asset.clone(), entry);
+        self.validate()?;
+        Ok(ReconcileOutcome::Added)
     }
 
     pub(crate) fn move_preferred(&mut self, source: &ReadTicket, target: &Record) -> Result<bool> {
