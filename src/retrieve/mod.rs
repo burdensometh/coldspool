@@ -3,7 +3,7 @@ mod schedule;
 
 use crate::{
     Error, Fault, Id, Result, Spool, Tier,
-    staging::Delivered,
+    staging::{Delivered, StageHealth},
     volume::{Drive, ReadTicket, Trace},
 };
 use std::fmt;
@@ -65,6 +65,50 @@ impl Batch {
         self.results
             .iter()
             .filter(|work| matches!(work.state, State::Failed(_)))
+            .count()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Restoration {
+    /// Held staging verifies against the pinned ticket; nothing was read.
+    Intact,
+    /// The payload verified but its receipt was gone and was republished.
+    ReceiptRestored,
+    /// The payload was missing or corrupt and was re-read from archive media.
+    Restaged,
+    /// Recovery of this request did not complete.
+    Failed(String),
+}
+
+impl fmt::Display for Restoration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Intact => "intact",
+            Self::ReceiptRestored => "receipt-restored",
+            Self::Restaged => "restaged",
+            Self::Failed(_) => "failed",
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovered {
+    pub request: Id,
+    pub outcome: Restoration,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Recovery {
+    pub results: Vec<Recovered>,
+    pub trace: Trace,
+}
+
+impl Recovery {
+    pub fn failed(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|item| matches!(item.outcome, Restoration::Failed(_)))
             .count()
     }
 }
@@ -175,6 +219,96 @@ impl Spool {
         {
             return Ok(());
         }
+        drive.mount(&self.media(), &item.ticket.location.volume)?;
+        let bytes = drive.read(&item.ticket)?;
+        self.stage_bytes(&item.id, &item.destination, &item.ticket, &bytes, fault)?;
+        Ok(())
+    }
+
+    /// Restore staging for requests that are staged but not yet delivered when
+    /// the staging disk lost or corrupted their files. Each candidate is
+    /// checked against its pinned ticket: intact staging is left alone without
+    /// mounting a volume, a lost receipt is republished without a media read,
+    /// and only a missing or corrupt payload is re-read from the request's
+    /// original generation, volume and extent. Requests with a durable
+    /// delivery receipt are complete and are never re-read.
+    pub fn recover_staging(&self, fault: Fault) -> Result<Recovery> {
+        let mut queue = self.load_queue()?;
+        let mut candidates = Vec::new();
+        for item in &queue.entries {
+            if item.state != State::Staged {
+                continue;
+            }
+            if self.has_delivery_receipt(&item.id, &item.destination)? {
+                continue;
+            }
+            candidates.push(item.clone());
+        }
+        candidates.sort_by(|left, right| {
+            (
+                &left.ticket.location.volume,
+                left.ticket.location.offset,
+                left.sequence,
+            )
+                .cmp(&(
+                    &right.ticket.location.volume,
+                    right.ticket.location.offset,
+                    right.sequence,
+                ))
+        });
+        let mut drive = Drive::new(self.config().drive.clone());
+        let mut recovery = Recovery::default();
+        for item in &candidates {
+            let health = match self.stage_health(&item.id, &item.destination, &item.ticket) {
+                Ok(health) => health,
+                Err(error) => {
+                    recovery.results.push(Recovered {
+                        request: item.id.clone(),
+                        outcome: Restoration::Failed(error.to_string()),
+                    });
+                    continue;
+                }
+            };
+            let restaged = match health {
+                StageHealth::Intact => {
+                    recovery.results.push(Recovered {
+                        request: item.id.clone(),
+                        outcome: Restoration::Intact,
+                    });
+                    continue;
+                }
+                StageHealth::ReceiptMissing => {
+                    self.republish_stage(&item.id, &item.destination, &item.ticket)?;
+                    recovery.results.push(Recovered {
+                        request: item.id.clone(),
+                        outcome: Restoration::ReceiptRestored,
+                    });
+                    continue;
+                }
+                StageHealth::PayloadLost => self.restage_one(item, &mut drive, fault),
+            };
+            let outcome = match restaged {
+                Ok(()) => Restoration::Restaged,
+                Err(error @ Error::Interrupted(_)) => return Err(error),
+                Err(error) => Restoration::Failed(error.to_string()),
+            };
+            let current = queue.get_mut(&item.id)?;
+            current.attempts = current.attempts.checked_add(1).ok_or_else(|| {
+                Error::Conflict(format!("attempt count exhausted for {}", current.id))
+            })?;
+            self.save_queue(&queue)?;
+            recovery.results.push(Recovered {
+                request: item.id.clone(),
+                outcome,
+            });
+        }
+        drive.unmount();
+        recovery.trace = drive.into_trace();
+        Ok(recovery)
+    }
+
+    fn restage_one(&self, item: &Request, drive: &mut Drive, fault: Fault) -> Result<()> {
+        self.clear_stage_receipt(&item.id, &item.destination)?;
         drive.mount(&self.media(), &item.ticket.location.volume)?;
         let bytes = drive.read(&item.ticket)?;
         self.stage_bytes(&item.id, &item.destination, &item.ticket, &bytes, fault)?;

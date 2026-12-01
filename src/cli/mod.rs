@@ -28,6 +28,7 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   retrieve enqueue REQUEST KEY DESTINATION [--tier rush|standard|bulk]
   retrieve plan [--limit COUNT]
   retrieve run [--limit COUNT] [--trace]
+  retrieve recover [--trace]
   retrieve list
   retrieve status REQUEST
   retrieve deliver REQUEST
@@ -323,6 +324,18 @@ fn retrieve(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
             }
             output::trace(&batch.trace, trace);
             if batch.failed() != 0 {
+                return Ok(1);
+            }
+        }
+        "recover" => {
+            let trace = args.flag("--trace")?;
+            args.finish()?;
+            let recovery = spool.recover_staging(fault)?;
+            for item in &recovery.results {
+                output::recovered(item);
+            }
+            output::trace(&recovery.trace, trace);
+            if recovery.failed() != 0 {
                 return Ok(1);
             }
         }

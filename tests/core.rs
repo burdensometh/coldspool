@@ -1,8 +1,8 @@
 use coldspool::{
     Asset, Config, Digest, Error, Fault, Id, Spool, Stop, Tier,
     ingest::Input,
-    retrieve::State,
-    volume::{Drive, Layout, VolumeState},
+    retrieve::{Recovered, Restoration, State},
+    volume::{Drive, Event, Layout, VolumeState},
 };
 use std::{
     fs::{self, OpenOptions},
@@ -496,6 +496,220 @@ fn rearchive_preserves_receipts_and_only_retires_after_pinned_reads() {
     assert!(spool.media().retired(&original).unwrap());
     assert!(!spool.retire_volume(&destination).unwrap().can_retire());
     assert_eq!(spool.audit_delivery(&id("old")).unwrap(), old);
+}
+
+#[test]
+fn lost_staging_is_restaged_from_the_pinned_ticket_without_touching_completed_work() {
+    let root = Root::new();
+    let spool = root.init();
+    let first = sealed(
+        &spool,
+        &[input("a", b"original"), input("b", b"held"), input("c", b"kept")],
+    );
+    spool.enqueue(&id("lost"), &id("a"), &id("out-lost"), None).unwrap();
+    spool
+        .enqueue(&id("receipt"), &id("b"), &id("out-receipt"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("intact"), &id("c"), &id("out-intact"), None)
+        .unwrap();
+    spool.stage_pending(3, normal()).unwrap();
+    // The catalog moves on: a newer generation, and the first generation's
+    // preferred location relocated by a repair.
+    let second = id("second");
+    spool.roll_volume(&first, &second, None, normal()).unwrap();
+    append(&spool, &second, "two", &[input("a", b"updated")]);
+    spool.seal_archive(&second, normal()).unwrap();
+    let copy = id("copy");
+    spool.create_volume(&copy, None).unwrap();
+    spool
+        .rearchive(
+            &id("move"),
+            &Asset::new(id("a"), 1).unwrap(),
+            &copy,
+            normal(),
+        )
+        .unwrap();
+    // A completed request on the newer generation.
+    spool.enqueue(&id("done"), &id("a"), &id("out-done"), None).unwrap();
+    spool.stage_pending(1, normal()).unwrap();
+    spool.deliver(&id("done"), normal()).unwrap();
+    // The staging disk loses files on its own.
+    let staging = root.0.join("staging");
+    fs::remove_file(staging.join("lost.bin")).unwrap();
+    fs::remove_file(staging.join("receipt.v1")).unwrap();
+    fs::remove_file(staging.join("done.bin")).unwrap();
+    drop(spool);
+
+    let spool = root.reopen();
+    let recovery = spool.recover_staging(normal()).unwrap();
+    let outcome = |request: &str| {
+        recovery
+            .results
+            .iter()
+            .find(|item| item.request == id(request))
+            .map(|item| item.outcome.clone())
+    };
+    assert_eq!(outcome("lost"), Some(Restoration::Restaged));
+    assert_eq!(outcome("receipt"), Some(Restoration::ReceiptRestored));
+    assert_eq!(outcome("intact"), Some(Restoration::Intact));
+    assert_eq!(outcome("done"), None);
+    assert_eq!(recovery.failed(), 0);
+    // Only the lost payload was re-read, from its original volume even though
+    // the catalog now prefers the repaired copy and a newer generation exists.
+    let mounted: Vec<Id> = recovery
+        .trace
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Mounted { volume, .. } => Some(volume.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(mounted, [first.clone()]);
+    assert_eq!(recovery.trace.metrics().payload_bytes, 8);
+    assert_eq!(spool.request(&id("lost")).unwrap().attempts, 2);
+    assert_eq!(spool.request(&id("receipt")).unwrap().attempts, 1);
+    assert_eq!(spool.request(&id("intact")).unwrap().attempts, 1);
+    assert_eq!(spool.request(&id("done")).unwrap().attempts, 1);
+
+    // Repeating recovery finds everything intact and reads nothing.
+    let again = spool.recover_staging(normal()).unwrap();
+    assert!(
+        again
+            .results
+            .iter()
+            .all(|item| item.outcome == Restoration::Intact)
+    );
+    assert_eq!(again.trace.metrics().mounts, 0);
+    assert_eq!(again.trace.metrics().media_bytes, 0);
+    assert_eq!(spool.request(&id("lost")).unwrap().attempts, 2);
+    assert_eq!(spool.request(&id("done")).unwrap().attempts, 1);
+
+    // The recovered request delivers its original pinned bytes.
+    let delivered = spool.deliver(&id("lost"), normal()).unwrap();
+    assert_eq!(delivered.ticket.asset.generation, 1);
+    assert_eq!(delivered.ticket.location.volume, first);
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("out-lost"))).unwrap(),
+        b"original"
+    );
+    // The completed delivery and its receipt remain queryable.
+    assert_eq!(
+        spool.audit_delivery(&id("done")).unwrap().ticket.asset.generation,
+        2
+    );
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("out-done"))).unwrap(),
+        b"updated"
+    );
+}
+
+#[test]
+fn corrupt_staging_is_replaced_and_recovery_resumes_from_controlled_stops() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"archive payload")]);
+    spool.enqueue(&id("r"), &id("a"), &id("out"), None).unwrap();
+    spool.stage_pending(1, normal()).unwrap();
+    fs::write(root.0.join("staging").join("r.bin"), b"tampered").unwrap();
+    assert!(matches!(
+        spool.recover_staging(fault(Stop::StageBody)),
+        Err(Error::Interrupted(Stop::StageBody))
+    ));
+    assert_eq!(spool.request(&id("r")).unwrap().attempts, 1);
+    drop(spool);
+
+    let spool = root.reopen();
+    // The interrupted restage left verified bytes without a receipt, so
+    // finishing the recovery needs no media read.
+    let recovery = spool.recover_staging(normal()).unwrap();
+    assert_eq!(
+        recovery.results,
+        [Recovered {
+            request: id("r"),
+            outcome: Restoration::ReceiptRestored,
+        }]
+    );
+    assert_eq!(recovery.trace.metrics().mounts, 0);
+    assert_eq!(spool.request(&id("r")).unwrap().attempts, 1);
+    let delivered = spool.deliver(&id("r"), normal()).unwrap();
+    assert_eq!(
+        fs::read(spool.delivery_path(&delivered.destination)).unwrap(),
+        b"archive payload"
+    );
+}
+
+#[test]
+fn recovery_reports_media_failures_and_never_rereads_completed_deliveries() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = sealed(&spool, &[input("bad", b"broken"), input("ok", b"fine")]);
+    spool.enqueue(&id("bad"), &id("bad"), &id("out-bad"), None).unwrap();
+    spool.enqueue(&id("ok"), &id("ok"), &id("out-ok"), None).unwrap();
+    spool
+        .enqueue(&id("late"), &id("ok"), &id("out-late"), None)
+        .unwrap();
+    spool.stage_pending(3, normal()).unwrap();
+    // A delivery whose durable receipt completed while its queue transition
+    // did not.
+    assert!(matches!(
+        spool.deliver(&id("late"), fault(Stop::DeliveryReceipt)),
+        Err(Error::Interrupted(Stop::DeliveryReceipt))
+    ));
+    // The staging disk loses every staged payload.
+    for name in ["bad.bin", "ok.bin", "late.bin"] {
+        fs::remove_file(root.0.join("staging").join(name)).unwrap();
+    }
+    // And one archived payload is damaged on the volume itself.
+    let record = &spool.media().records(&volume).unwrap()[0];
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(spool.media().media_path(&volume))
+        .unwrap();
+    file.seek(SeekFrom::Start(record.location.end - 1)).unwrap();
+    file.write_all(b"!").unwrap();
+    file.sync_all().unwrap();
+    drop(spool);
+
+    let spool = root.reopen();
+    let recovery = spool.recover_staging(normal()).unwrap();
+    assert_eq!(recovery.failed(), 1);
+    let outcome = |request: &str| {
+        recovery
+            .results
+            .iter()
+            .find(|item| item.request == id(request))
+            .map(|item| item.outcome.clone())
+    };
+    assert!(
+        matches!(outcome("bad"), Some(Restoration::Failed(message)) if message.contains("checksum"))
+    );
+    assert_eq!(outcome("ok"), Some(Restoration::Restaged));
+    assert_eq!(outcome("late"), None);
+    let reads = recovery
+        .trace
+        .events()
+        .iter()
+        .filter(|event| matches!(event, Event::Read { .. }))
+        .count();
+    assert_eq!(reads, 2);
+    assert_eq!(spool.request(&id("bad")).unwrap().attempts, 2);
+    assert_eq!(spool.request(&id("ok")).unwrap().attempts, 2);
+    assert_eq!(spool.request(&id("late")).unwrap().attempts, 1);
+    assert_eq!(spool.request(&id("bad")).unwrap().state, State::Staged);
+    // The completed delivery finishes from its receipt without staging.
+    spool.deliver(&id("late"), normal()).unwrap();
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("out-late"))).unwrap(),
+        b"fine"
+    );
+    // The healthy request delivers its recovered bytes.
+    spool.deliver(&id("ok"), normal()).unwrap();
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("out-ok"))).unwrap(),
+        b"fine"
+    );
 }
 
 #[test]

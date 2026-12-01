@@ -3,7 +3,7 @@ use coldspool::{
     catalog::Entry,
     ingest::SealReceipt,
     repair::{Inspection, Receipt, RetirePlan},
-    retrieve::{Request, State},
+    retrieve::{Recovered, Request, Restoration, State},
     staging::Delivered,
     volume::{Record, Trace, VolumeInfo},
 };
@@ -101,6 +101,16 @@ pub(super) fn failure(state: &State) -> String {
         State::Failed(message) => format!("\tdetail={}", message.replace(['\t', '\n', '\r'], " ")),
         _ => String::new(),
     }
+}
+
+pub(super) fn recovered(item: &Recovered) {
+    let detail = match &item.outcome {
+        Restoration::Failed(message) => {
+            format!("\tdetail={}", message.replace(['\t', '\n', '\r'], " "))
+        }
+        _ => String::new(),
+    };
+    println!("recover\t{}\t{}{detail}", item.request, item.outcome);
 }
 
 pub(super) fn trace(trace: &Trace, details: bool) {

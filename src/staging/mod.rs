@@ -25,6 +25,16 @@ pub(crate) struct PublicationState {
     pub(crate) delivered_bytes: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StageHealth {
+    /// Receipt and payload both verify against the request's pinned ticket.
+    Intact,
+    /// The payload verifies but its durable receipt is gone.
+    ReceiptMissing,
+    /// The payload is missing or fails verification against the ticket.
+    PayloadLost,
+}
+
 impl Files {
     fn new(spool: &Spool, request: &Id, destination: &Id) -> Self {
         Self {
@@ -162,6 +172,71 @@ impl Spool {
             )));
         }
         Ok(Some(receipt))
+    }
+
+    /// Inspect the held staging for a request without altering it. A receipt
+    /// whose identity differs from the request ticket is corrupt state, not a
+    /// recoverable loss.
+    pub(crate) fn stage_health(
+        &self,
+        request: &Id,
+        destination: &Id,
+        ticket: &ReadTicket,
+    ) -> Result<StageHealth> {
+        let files = Files::new(self, request, destination);
+        let receipt = receipts::load_stage(&files.stage_receipt)?;
+        if let Some(receipt) = &receipt {
+            let expected = Staged {
+                request: request.clone(),
+                ticket: ticket.clone(),
+            };
+            require_expected(receipt, &expected, "staged receipt", request)?;
+        }
+        let verified = fs::matches(&files.staged, ticket.digest, ticket.length)?;
+        Ok(match (receipt.is_some(), verified) {
+            (true, true) => StageHealth::Intact,
+            (false, true) => StageHealth::ReceiptMissing,
+            (_, false) => StageHealth::PayloadLost,
+        })
+    }
+
+    /// Republish the stage receipt for a payload that still verifies, without
+    /// reading archive media.
+    pub(crate) fn republish_stage(
+        &self,
+        request: &Id,
+        destination: &Id,
+        ticket: &ReadTicket,
+    ) -> Result<Staged> {
+        let files = Files::new(self, request, destination);
+        let expected = Staged {
+            request: request.clone(),
+            ticket: ticket.clone(),
+        };
+        if receipts::load_stage(&files.stage_receipt)?.is_some() {
+            return Err(Error::Conflict(format!(
+                "stage receipt for {request} already exists"
+            )));
+        }
+        if !fs::matches(&files.staged, ticket.digest, ticket.length)? {
+            return Err(Error::Corrupt(format!(
+                "cannot publish a stage receipt for {request} without verified bytes"
+            )));
+        }
+        receipts::save_stage(&files.stage_receipt, &expected)?;
+        Ok(expected)
+    }
+
+    /// Drop the stage receipt so a recovery read can replace the payload.
+    pub(crate) fn clear_stage_receipt(&self, request: &Id, destination: &Id) -> Result<()> {
+        let files = Files::new(self, request, destination);
+        fs::remove_if_exists(&files.stage_receipt)?;
+        Ok(())
+    }
+
+    pub(crate) fn has_delivery_receipt(&self, request: &Id, destination: &Id) -> Result<bool> {
+        let files = Files::new(self, request, destination);
+        Ok(receipts::load_delivery(&files.delivery_receipt)?.is_some())
     }
 
     pub(crate) fn publish_delivery(
