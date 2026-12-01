@@ -42,6 +42,8 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   repair trim VOLUME
   repair rearchive OPERATION KEY GENERATION DESTINATION_VOLUME
   repair receipt OPERATION
+  repair cancel OPERATION
+  repair cancellation OPERATION
   repair retire-plan VOLUME
   repair retire VOLUME
   fault-points
@@ -362,11 +364,12 @@ fn repair(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
             args.finish()?;
             let report = spool.audit_archive()?;
             println!(
-                "audit\tvolumes={}\tplacements={}\trequests={}\tunfinished_repairs={}\tinconsistent={}",
+                "audit\tvolumes={}\tplacements={}\trequests={}\tunfinished_repairs={}\tcancelled_repairs={}\tinconsistent={}",
                 report.volumes,
                 report.placements,
                 report.requests,
                 report.unfinished_repairs,
+                report.cancelled_repairs,
                 report.inconsistent(),
             );
             for finding in &report.findings {
@@ -390,6 +393,9 @@ fn repair(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
             }
             for operation in inventory.pending_repairs {
                 println!("unfinished-repair\t{operation}");
+            }
+            for operation in inventory.cancelled_repairs {
+                println!("cancelled-repair\t{operation}");
             }
             for issue in &inventory.issues {
                 println!("issue\t{issue}");
@@ -432,6 +438,16 @@ fn repair(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
             let operation = args.parse("repair operation")?;
             args.finish()?;
             output::repair_receipt(&spool.repair_receipt(&operation)?);
+        }
+        "cancel" => {
+            let operation = args.parse("repair operation")?;
+            args.finish()?;
+            output::repair_cancellation(&spool.cancel_repair(&operation, fault)?);
+        }
+        "cancellation" => {
+            let operation = args.parse("repair operation")?;
+            args.finish()?;
+            output::repair_cancellation(&spool.repair_cancellation(&operation)?);
         }
         "retire-plan" | "retire" => {
             let id = args.parse("volume id")?;

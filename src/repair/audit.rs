@@ -41,6 +41,7 @@ pub enum FindingKind {
     UnexpectedPublication,
     InvalidPublication,
     RepairPending,
+    RepairCancelled,
     UnownedDestination,
 }
 
@@ -61,6 +62,7 @@ impl fmt::Display for FindingKind {
             Self::UnexpectedPublication => "unexpected-publication",
             Self::InvalidPublication => "invalid-publication",
             Self::RepairPending => "repair-pending",
+            Self::RepairCancelled => "repair-cancelled",
             Self::UnownedDestination => "unowned-destination",
         })
     }
@@ -80,6 +82,7 @@ pub struct Audit {
     pub placements: usize,
     pub requests: usize,
     pub unfinished_repairs: usize,
+    pub cancelled_repairs: usize,
     pub findings: Vec<Finding>,
 }
 
@@ -118,7 +121,8 @@ impl Spool {
     pub fn audit_archive(&self) -> Result<Audit> {
         let mut report = Audit::default();
         let catalog = self.catalog()?;
-        let volumes = self.audit_volume_evidence(&catalog, &mut report)?;
+        let cancelled = self.cancelled_destinations()?;
+        let volumes = self.audit_volume_evidence(&catalog, &cancelled, &mut report)?;
         for entry in catalog.entries() {
             for placement in entry.placements() {
                 report.placements += 1;
@@ -220,12 +224,75 @@ impl Spool {
                 format!("{} -> {}", plan.source.location, plan.destination),
             );
         }
+        let cancelled_ids = self.repair_cancellations()?;
+        for id in &cancelled_ids {
+            report.cancelled_repairs += 1;
+            let detail = match &id.abandoned {
+                Some(ticket) => format!(
+                    "{} source {} retained, abandoned copy at {}",
+                    id.operation, id.source.location, ticket.location
+                ),
+                None => format!(
+                    "{} source {} retained, destination {} never held bytes",
+                    id.operation, id.source.location, id.destination
+                ),
+            };
+            report.add(
+                Severity::Recoverable,
+                FindingKind::RepairCancelled,
+                &id.operation,
+                detail,
+            );
+        }
+        if !cancelled.is_empty() {
+            let records_by_volume = Self::abandoned_volume_records(self, &cancelled, &catalog)?;
+            for (volume, count) in records_by_volume {
+                if count != 0 {
+                    report.add(
+                        Severity::Recoverable,
+                        FindingKind::UnpublishedSealedRecords,
+                        &volume,
+                        format!(
+                            "{count} sealed records on cancelled repair destination {volume} are abandoned"
+                        ),
+                    );
+                }
+            }
+        }
         Ok(report)
+    }
+
+    fn abandoned_volume_records(
+        &self,
+        cancelled: &BTreeSet<Id>,
+        catalog: &Catalog,
+    ) -> Result<BTreeMap<Id, usize>> {
+        let media = self.media();
+        let mut counts = BTreeMap::new();
+        for volume in cancelled {
+            let info = match media.info(volume) {
+                Ok(info) => info,
+                Err(_) => continue,
+            };
+            if info.state() != VolumeState::Sealed {
+                continue;
+            }
+            let count = match media.records(volume) {
+                Ok(records) => records
+                    .into_iter()
+                    .filter(|record| !catalog.contains_record(record))
+                    .count(),
+                Err(_) => continue,
+            };
+            counts.insert(volume.clone(), count);
+        }
+        Ok(counts)
     }
 
     fn audit_volume_evidence(
         &self,
         catalog: &Catalog,
+        cancelled: &BTreeSet<Id>,
         report: &mut Audit,
     ) -> Result<BTreeMap<Id, Evidence>> {
         let media = self.media();
@@ -264,7 +331,7 @@ impl Spool {
                 for record in records {
                     if catalog.contains_record(&record) {
                         known_placements.insert(record.location);
-                    } else {
+                    } else if !cancelled.contains(&id) {
                         unpublished += 1;
                     }
                 }

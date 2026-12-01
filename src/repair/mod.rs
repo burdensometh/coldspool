@@ -8,7 +8,7 @@ use crate::{Asset, Error, Fault, Id, Result, Spool, Stop, fs};
 use std::collections::BTreeSet;
 
 pub use audit::{Audit, Finding, FindingKind, Severity};
-pub use journal::Receipt;
+pub use journal::{Cancellation, Receipt};
 
 #[derive(Debug)]
 pub struct Inspection {
@@ -33,6 +33,7 @@ pub struct Inventory {
     pub issues: Vec<String>,
     pub pending_requests: Vec<Id>,
     pub pending_repairs: Vec<Id>,
+    pub cancelled_repairs: Vec<Id>,
 }
 
 #[derive(Debug)]
@@ -87,6 +88,7 @@ impl Spool {
             issues: Vec::new(),
             pending_requests: Vec::new(),
             pending_repairs: Vec::new(),
+            cancelled_repairs: Vec::new(),
         };
         for id in media.volume_ids()? {
             match self.inspect_with_catalog(&id, &catalog) {
@@ -102,6 +104,11 @@ impl Spool {
         for plan in self.unfinished_repairs()? {
             report.pending_repairs.push(plan.operation);
         }
+        report.cancelled_repairs = self
+            .repair_cancellations()?
+            .into_iter()
+            .map(|item| item.operation)
+            .collect();
         Ok(report)
     }
 
@@ -221,6 +228,17 @@ impl Spool {
         let mut catalog = self.catalog()?;
         let entry = catalog.at_generation(asset)?;
         let plan_path = self.repair_plan_path(operation);
+        let cancel_path = self.repair_cancel_path(operation);
+        if let Some(cancellation) = journal::load_cancellation(&cancel_path)? {
+            if cancellation.source.asset != *asset || cancellation.destination != *destination {
+                return Err(Error::Conflict(format!(
+                    "repair {operation} has different original arguments"
+                )));
+            }
+            return Err(Error::Conflict(format!(
+                "repair {operation} was cancelled and its destination is abandoned"
+            )));
+        }
         if let Some(receipt) = self.repair_receipt_optional(operation)? {
             if receipt.source.asset != *asset || receipt.destination.location.volume != *destination
             {
@@ -302,6 +320,139 @@ impl Spool {
             .ok_or_else(|| Error::Missing(format!("repair receipt {operation}")))
     }
 
+    /// Undo a rearchive while its destination is sealed but still unpublished.
+    ///
+    /// The catalog decides whether the move is still reversible: once the
+    /// destination location has been published, cancellation is refused even if
+    /// the repair receipt has not been written yet. On success the source stays
+    /// the preferred placement, scheduled retrievals keep their pinned tickets,
+    /// the destination media bytes are retained and marked abandoned, and the
+    /// repair plan is removed so its destination reservation is released.
+    pub fn cancel_repair(&self, operation: &Id, fault: Fault) -> Result<Cancellation> {
+        let cancel_path = self.repair_cancel_path(operation);
+        if let Some(cancellation) = journal::load_cancellation(&cancel_path)? {
+            if cancellation.operation != *operation {
+                return Err(Error::Corrupt(format!(
+                    "repair cancellation identity differs for {operation}"
+                )));
+            }
+            // A stale plan left by an interrupted cancel is reconciled away, so
+            // repeated cancels always return the same durable conclusion.
+            fs::remove_if_exists(&self.repair_plan_path(operation))?;
+            return Ok(cancellation);
+        }
+        if self.repair_receipt_optional(operation)?.is_some() {
+            return Err(Error::Conflict(format!(
+                "repair {operation} already completed and cannot be cancelled"
+            )));
+        }
+        let plan_path = self.repair_plan_path(operation);
+        let plan = journal::load_plan(&plan_path)?
+            .ok_or_else(|| Error::Missing(format!("unfinished repair plan {operation}")))?;
+        if plan.operation != *operation {
+            return Err(Error::Corrupt(format!(
+                "repair plan identity differs for {operation}"
+            )));
+        }
+        let catalog = self.catalog()?;
+        if catalog.move_published(&plan.source.asset, operation)? {
+            return Err(Error::Conflict(format!(
+                "repair {operation} already published its destination and cannot be cancelled"
+            )));
+        }
+        let entry = catalog.at_generation(&plan.source.asset)?;
+        if entry.ticket() != plan.source {
+            return Err(Error::Conflict(format!(
+                "preferred location changed for {} since repair {operation} started",
+                plan.source.asset
+            )));
+        }
+
+        let records = self.media().records(&plan.destination)?;
+        let abandoned = match records.as_slice() {
+            [] => None,
+            [record]
+                if record.kind == RecordKind::Copy
+                    && record.operation == plan.operation
+                    && record.asset == plan.source.asset
+                    && record.digest == plan.source.digest
+                    && record.length == plan.source.length =>
+            {
+                Some(ticket(record))
+            }
+            _ => {
+                return Err(Error::Conflict(format!(
+                    "repair destination {} holds unexpected records",
+                    plan.destination
+                )));
+            }
+        };
+        let cancellation = Cancellation {
+            operation: operation.clone(),
+            source: plan.source.clone(),
+            destination: plan.destination.clone(),
+            tier: plan.tier,
+            abandoned,
+        };
+        // The durable conclusion lands before the reservation is released, so a
+        // crash between the two simply replays into the same cancellation.
+        journal::save_cancellation(&cancel_path, &cancellation)?;
+        fault.check(Stop::RepairCancel)?;
+        fs::remove_if_exists(&plan_path)?;
+        Ok(cancellation)
+    }
+
+    pub fn repair_cancellation(&self, operation: &Id) -> Result<Cancellation> {
+        let cancellation = journal::load_cancellation(&self.repair_cancel_path(operation))?
+            .ok_or_else(|| Error::Missing(format!("repair cancellation {operation}")))?;
+        if cancellation.operation != *operation {
+            return Err(Error::Corrupt(format!(
+                "repair cancellation identity differs for {operation}"
+            )));
+        }
+        Ok(cancellation)
+    }
+
+    /// Volumes whose repair was cancelled and whose sealed copy must never be
+    /// republished by another operation.
+    pub(crate) fn cancelled_destinations(&self) -> Result<BTreeSet<Id>> {
+        Ok(self
+            .repair_cancellations()?
+            .into_iter()
+            .map(|cancellation| cancellation.destination)
+            .collect())
+    }
+
+    /// Every durable cancellation conclusion, ordered by operation id.
+    pub fn repair_cancellations(&self) -> Result<Vec<Cancellation>> {
+        let repair_dir = self.state("repair");
+        let names = std::fs::read_dir(&repair_dir)
+            .map_err(|error| Error::io("list repair cancellations", &repair_dir, error))?;
+        let mut result = Vec::new();
+        for candidate in names {
+            let candidate =
+                candidate.map_err(|error| Error::io("read repair entry", &repair_dir, error))?;
+            let name = candidate.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".cancel.v1"))
+            else {
+                continue;
+            };
+            let id: Id = crate::wire::parsed(id, "repair cancellation file")?;
+            let cancellation = journal::load_cancellation(&candidate.path())?
+                .ok_or_else(|| Error::Corrupt(format!("repair cancellation {id} vanished")))?;
+            if cancellation.operation != id {
+                return Err(Error::Corrupt(format!(
+                    "repair cancellation identity differs for {id}"
+                )));
+            }
+            result.push(cancellation);
+        }
+        result.sort_by(|left, right| left.operation.cmp(&right.operation));
+        Ok(result)
+    }
+
     fn repair_receipt_optional(&self, operation: &Id) -> Result<Option<Receipt>> {
         let receipt = journal::load_receipt(&self.repair_receipt_path(operation))?;
         if receipt
@@ -343,9 +494,12 @@ impl Spool {
                     "repair plan identity differs for {id}"
                 )));
             }
-            if self.repair_receipt_optional(&id)?.is_none() {
-                result.push(plan);
+            if self.repair_receipt_optional(&id)?.is_some()
+                || journal::load_cancellation(&self.repair_cancel_path(&id))?.is_some()
+            {
+                continue;
             }
+            result.push(plan);
         }
         result.sort_by(|left, right| left.operation.cmp(&right.operation));
         Ok(result)
@@ -355,6 +509,11 @@ impl Spool {
         if source.location.volume == *destination || self.writer()?.as_ref() == Some(destination) {
             return Err(Error::Conflict(format!(
                 "repair destination {destination} must be separate from source and writer"
+            )));
+        }
+        if self.cancelled_destinations()?.contains(destination) {
+            return Err(Error::Conflict(format!(
+                "repair destination {destination} was abandoned by a cancelled repair"
             )));
         }
         let info = self.media().info(destination)?;
@@ -433,6 +592,12 @@ impl Spool {
         self.path()
             .join("repair")
             .join(format!("{operation}.receipt.v1"))
+    }
+
+    fn repair_cancel_path(&self, operation: &Id) -> std::path::PathBuf {
+        self.path()
+            .join("repair")
+            .join(format!("{operation}.cancel.v1"))
     }
 }
 

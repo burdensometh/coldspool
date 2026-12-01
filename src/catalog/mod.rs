@@ -108,6 +108,16 @@ impl Catalog {
             .collect()
     }
 
+    /// Whether the catalog has published a move placement for this repair
+    /// operation. Publication, not the repair receipt, closes the cancel window.
+    pub(crate) fn move_published(&self, asset: &Asset, operation: &Id) -> Result<bool> {
+        Ok(self
+            .at_generation(asset)?
+            .moves
+            .iter()
+            .any(|placement| placement.operation == *operation))
+    }
+
     pub fn contains_record(&self, record: &Record) -> bool {
         self.entries.get(&record.asset).is_some_and(|entry| {
             entry.tier == record.tier

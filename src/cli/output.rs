@@ -2,7 +2,7 @@ use coldspool::{
     Result, Spool,
     catalog::Entry,
     ingest::SealReceipt,
-    repair::{Inspection, Receipt, RetirePlan},
+    repair::{Cancellation, Inspection, Receipt, RetirePlan},
     retrieve::{Request, State},
     staging::Delivered,
     volume::{Record, Trace, VolumeInfo},
@@ -133,6 +133,22 @@ pub(super) fn repair_receipt(item: &Receipt) {
         item.destination.location,
         item.source.length,
         item.source.digest,
+    );
+}
+
+pub(super) fn repair_cancellation(item: &Cancellation) {
+    let abandoned = item
+        .abandoned
+        .as_ref()
+        .map_or_else(|| "-".to_owned(), |ticket| ticket.location.to_string());
+    println!(
+        "repair-cancel\t{}\t{}\t{}\tsource={}\tabandoned={}\t{}",
+        item.operation,
+        item.source.asset,
+        item.destination,
+        item.source.location,
+        abandoned,
+        item.tier,
     );
 }
 

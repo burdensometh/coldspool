@@ -15,10 +15,11 @@ pub enum Stop {
     DeliveryReceipt,
     RepairDestination,
     RepairPublish,
+    RepairCancel,
 }
 
 impl Stop {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::AppendBody,
         Self::AppendWatermark,
         Self::SealFooter,
@@ -31,6 +32,7 @@ impl Stop {
         Self::DeliveryReceipt,
         Self::RepairDestination,
         Self::RepairPublish,
+        Self::RepairCancel,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -47,6 +49,7 @@ impl Stop {
             Self::DeliveryReceipt => "delivery-receipt",
             Self::RepairDestination => "repair-destination",
             Self::RepairPublish => "repair-publish",
+            Self::RepairCancel => "repair-cancel",
         }
     }
 }

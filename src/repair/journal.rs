@@ -7,6 +7,7 @@ use std::{fmt::Write, path::Path};
 
 const PLAN: &str = "COLD-SPOOL-REPAIR-PLAN-V1";
 const RECEIPT: &str = "COLD-SPOOL-REPAIR-RECEIPT-V1";
+const CANCELLATION: &str = "COLD-SPOOL-REPAIR-CANCELLATION-V1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
@@ -14,6 +15,17 @@ pub struct Receipt {
     pub source: ReadTicket,
     pub destination: ReadTicket,
     pub tier: Tier,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cancellation {
+    pub operation: Id,
+    pub source: ReadTicket,
+    pub destination: Id,
+    pub tier: Tier,
+    /// Ticket of the sealed but unpublished copy, or `None` when the repair
+    /// stopped before its destination held any bytes.
+    pub abandoned: Option<ReadTicket>,
 }
 
 pub(super) struct Plan {
@@ -92,6 +104,53 @@ fn optional_rows(path: &Path, header: &str) -> Result<Option<Vec<String>>> {
         Err(error) if error.is_missing_file() => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+pub(super) fn save_cancellation(path: &Path, item: &Cancellation) -> Result<()> {
+    let mut body = format!("{}\t{}\t{}\n", item.operation, item.tier, item.destination);
+    write_ticket(&mut body, &item.source);
+    match &item.abandoned {
+        Some(ticket) => write_ticket(&mut body, ticket),
+        None => body.push_str("-\n"),
+    }
+    wire::store(path, CANCELLATION, &body)
+}
+
+pub(super) fn load_cancellation(path: &Path) -> Result<Option<Cancellation>> {
+    let Some(rows) = optional_rows(path, CANCELLATION)? else {
+        return Ok(None);
+    };
+    let [identity, source, abandoned] = rows.as_slice() else {
+        return Err(Error::Corrupt(
+            "repair cancellation must contain one source and one destination row".into(),
+        ));
+    };
+    let [operation, tier, destination] = wire::fields(identity)?;
+    let abandoned = if abandoned == "-" {
+        None
+    } else {
+        Some(read_ticket(abandoned)?)
+    };
+    let cancellation = Cancellation {
+        operation: wire::parsed(operation, "repair operation")?,
+        source: read_ticket(source)?,
+        destination: wire::parsed(destination, "repair destination")?,
+        tier: wire::parsed(tier, "repair archive tier")?,
+        abandoned,
+    };
+    if let Some(ticket) = &cancellation.abandoned {
+        if ticket.asset != cancellation.source.asset
+            || ticket.digest != cancellation.source.digest
+            || ticket.length != cancellation.source.length
+            || ticket.location.volume != cancellation.destination
+            || ticket.location.volume == cancellation.source.location.volume
+        {
+            return Err(Error::Corrupt(
+                "repair cancellation abandoned ticket does not match its source".into(),
+            ));
+        }
+    }
+    Ok(Some(cancellation))
 }
 
 fn write_ticket(body: &mut String, ticket: &ReadTicket) {

@@ -506,3 +506,265 @@ fn competing_open_is_rejected_until_lock_holder_exits() {
     drop(spool);
     assert!(Spool::open(&root.0).is_ok());
 }
+
+#[test]
+fn unpublished_rearchive_can_be_cancelled_and_the_conclusion_survives_reopen() {
+    let root = Root::new();
+    let spool = root.init();
+    let original = sealed(&spool, &[input("a", b"same bytes")]);
+    let destination = id("copy");
+    spool.create_volume(&destination, None).unwrap();
+    spool
+        .enqueue(&id("pinned"), &id("a"), &id("pinned"), None)
+        .unwrap();
+    let asset = Asset::new(id("a"), 1).unwrap();
+    let op = id("move");
+
+    // Target volume is sealed and read back, but the catalog still points at
+    // the source because publication has not run yet.
+    assert!(matches!(
+        spool.rearchive(&op, &asset, &destination, fault(Stop::RepairDestination)),
+        Err(Error::Interrupted(Stop::RepairDestination))
+    ));
+    assert_eq!(
+        spool.media().info(&destination).unwrap().state(),
+        VolumeState::Sealed
+    );
+    assert_eq!(
+        spool
+            .catalog()
+            .unwrap()
+            .at_generation(&asset)
+            .unwrap()
+            .preferred()
+            .location
+            .volume,
+        original
+    );
+
+    let cancelled = spool.cancel_repair(&op, normal()).unwrap();
+    assert_eq!(cancelled.operation, op);
+    assert_eq!(cancelled.source.location.volume, original);
+    assert_eq!(cancelled.destination, destination);
+    let abandoned = cancelled.abandoned.clone().expect("sealed copy exists");
+    assert_eq!(abandoned.location.volume, destination);
+    assert_eq!(abandoned.digest, cancelled.source.digest);
+
+    // Source remains preferred, the pending retrieval still serves source bytes.
+    let entry = spool.catalog().unwrap();
+    assert_eq!(
+        entry
+            .at_generation(&asset)
+            .unwrap()
+            .preferred()
+            .location
+            .volume,
+        original
+    );
+    spool.stage_pending(1, normal()).unwrap();
+    let delivered = spool.deliver(&id("pinned"), normal()).unwrap();
+    assert_eq!(delivered.ticket, cancelled.source);
+
+    // The reservation is released: inventory and retire planning no longer
+    // reference this repair, while the sealed media bytes stay in place.
+    let inventory = spool.inventory().unwrap();
+    assert!(inventory.pending_repairs.is_empty());
+    assert_eq!(inventory.cancelled_repairs, [op.clone()]);
+    assert!(spool.retire_plan(&destination).unwrap().repairs.is_empty());
+    let records = spool.media().records(&destination).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].location, abandoned.location);
+
+    // Repeated cancels return the identical conclusion, even after a reopen.
+    assert_eq!(spool.cancel_repair(&op, normal()).unwrap(), cancelled);
+    drop(spool);
+    let spool = root.reopen();
+    assert_eq!(spool.repair_cancellation(&op).unwrap(), cancelled);
+    assert_eq!(spool.cancel_repair(&op, normal()).unwrap(), cancelled);
+    assert!(spool.repair_receipt(&op).is_err());
+
+    // Audit reports the recoverable abandoned copy but no inconsistency.
+    let audit = spool.audit_archive().unwrap();
+    assert_eq!(audit.cancelled_repairs, 1);
+    assert_eq!(audit.inconsistent(), 0);
+    assert!(audit.findings.iter().any(|finding| finding.kind
+        == coldspool::repair::FindingKind::RepairCancelled
+        && finding.subject == op));
+}
+
+#[test]
+fn published_rearchive_rejects_cancellation_even_without_its_receipt() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"same bytes")]);
+    let destination = id("copy");
+    spool.create_volume(&destination, None).unwrap();
+    let asset = Asset::new(id("a"), 1).unwrap();
+    let op = id("move");
+
+    // After this stop the catalog move is durable, but the repair receipt has
+    // not been written yet.
+    assert!(matches!(
+        spool.rearchive(&op, &asset, &destination, fault(Stop::RepairPublish)),
+        Err(Error::Interrupted(Stop::RepairPublish))
+    ));
+    assert!(
+        spool
+            .catalog()
+            .unwrap()
+            .at_generation(&asset)
+            .unwrap()
+            .placements()
+            .any(|placement| placement.operation == op && placement.location.volume == destination)
+    );
+    assert!(spool.repair_receipt(&op).is_err());
+    assert!(matches!(
+        spool.cancel_repair(&op, normal()),
+        Err(Error::Conflict(_))
+    ));
+
+    // Completing the rearchive still finishes the original operation.
+    let receipt = spool
+        .rearchive(&op, &asset, &destination, normal())
+        .unwrap();
+    assert_eq!(receipt.destination.location.volume, destination);
+    assert!(matches!(
+        spool.cancel_repair(&op, normal()),
+        Err(Error::Conflict(_))
+    ));
+    assert!(spool.repair_cancellation(&op).is_err());
+}
+
+#[test]
+fn cancelled_repair_blocks_retry_rearchive_and_reuse_of_its_destination() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"same bytes")]);
+    let destination = id("copy");
+    spool.create_volume(&destination, None).unwrap();
+    let asset = Asset::new(id("a"), 1).unwrap();
+    let op = id("move");
+    spool
+        .rearchive(&op, &asset, &destination, fault(Stop::RepairDestination))
+        .unwrap_err();
+    let cancelled = spool.cancel_repair(&op, normal()).unwrap();
+    assert!(cancelled.abandoned.is_some());
+
+    // Retrying the same operation can never republish the abandoned target.
+    assert!(matches!(
+        spool.rearchive(&op, &asset, &destination, normal()),
+        Err(Error::Conflict(_))
+    ));
+
+    // A fresh operation cannot claim the abandoned volume either, and it cannot
+    // be reactivated as an archive writer.
+    let next = id("move-2");
+    assert!(matches!(
+        spool.rearchive(&next, &asset, &destination, normal()),
+        Err(Error::Conflict(_))
+    ));
+    assert!(spool.use_volume(&destination).is_err());
+
+    // A genuinely new empty volume lets a fresh rearchive succeed.
+    let replacement = id("copy-2");
+    spool.create_volume(&replacement, None).unwrap();
+    let receipt = spool
+        .rearchive(&next, &asset, &replacement, normal())
+        .unwrap();
+    assert_eq!(receipt.destination.location.volume, replacement);
+
+    // The abandoned bytes are untouched and remain absent from the catalog.
+    let catalog = spool.catalog().unwrap();
+    let entry = catalog.at_generation(&asset).unwrap();
+    assert!(
+        entry
+            .placements()
+            .all(|placement| placement.location.volume != destination)
+    );
+    let abandoned = cancelled.abandoned.unwrap().location;
+    let records = spool.media().records(&destination).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].location, abandoned);
+}
+
+#[test]
+fn a_cancel_marker_left_with_its_plan_still_reconciles_to_one_conclusion() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"same bytes")]);
+    let destination = id("copy");
+    spool.create_volume(&destination, None).unwrap();
+    let asset = Asset::new(id("a"), 1).unwrap();
+    let op = id("move");
+    spool
+        .rearchive(&op, &asset, &destination, fault(Stop::RepairDestination))
+        .unwrap_err();
+    let plan_path = root.0.join("repair").join(format!("{op}.plan.v1"));
+
+    // Controlled stop after the cancellation marker is durable and before the
+    // plan reservation is released.
+    assert!(matches!(
+        spool.cancel_repair(&op, fault(Stop::RepairCancel)),
+        Err(Error::Interrupted(Stop::RepairCancel))
+    ));
+    assert!(plan_path.exists());
+    let cancelled = spool.repair_cancellation(&op).unwrap();
+    drop(spool);
+
+    let spool = root.reopen();
+    // The stale plan must not surface as an unfinished repair.
+    assert!(spool.inventory().unwrap().pending_repairs.is_empty());
+    assert_eq!(spool.repair_cancellation(&op).unwrap(), cancelled);
+    // Replaying the cancel reconciles the stale plan and stays idempotent.
+    assert_eq!(spool.cancel_repair(&op, normal()).unwrap(), cancelled);
+    assert!(!plan_path.exists());
+    assert!(spool.repair_receipt(&op).is_err());
+    // Source still serves retrievals; the abandoned volume is retired-able.
+    assert_eq!(
+        spool
+            .catalog()
+            .unwrap()
+            .at_generation(&asset)
+            .unwrap()
+            .preferred()
+            .location
+            .volume,
+        cancelled.source.location.volume
+    );
+}
+
+#[test]
+fn cancellation_before_any_destination_bytes_marks_an_empty_abandonment() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"same bytes")]);
+    let destination = id("copy");
+    spool.create_volume(&destination, None).unwrap();
+    let asset = Asset::new(id("a"), 1).unwrap();
+    let op = id("move");
+
+    // Simulate a repair that only reached its durable plan: the destination
+    // volume is still open with no frames.
+    spool
+        .rearchive(&op, &asset, &destination, fault(Stop::AppendBody))
+        .unwrap_err();
+    assert_eq!(
+        spool.media().info(&destination).unwrap().watermark.records,
+        0
+    );
+    let cancelled = spool.cancel_repair(&op, normal()).unwrap();
+    assert!(cancelled.abandoned.is_none());
+    assert_eq!(cancelled.destination, destination);
+    assert_eq!(spool.cancel_repair(&op, normal()).unwrap(), cancelled);
+
+    // The empty but reserved volume still cannot be silently reused.
+    assert!(spool.use_volume(&destination).is_err());
+    let other = id("move-other");
+    assert!(matches!(
+        spool.rearchive(&other, &asset, &destination, normal()),
+        Err(Error::Conflict(_))
+    ));
+    let audit = spool.audit_archive().unwrap();
+    assert_eq!(audit.inconsistent(), 0);
+    assert_eq!(audit.cancelled_repairs, 1);
+}

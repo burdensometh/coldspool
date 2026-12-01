@@ -61,6 +61,11 @@ impl Spool {
                 "volume {volume} is reserved by repair {owner}"
             )));
         }
+        if self.cancelled_destinations()?.contains(volume) {
+            return Err(Error::Conflict(format!(
+                "volume {volume} was abandoned by a cancelled repair"
+            )));
+        }
         if let Some(previous) = writer {
             if self.media().info(&previous)?.state() != VolumeState::Sealed {
                 return Err(Error::Conflict(format!(
