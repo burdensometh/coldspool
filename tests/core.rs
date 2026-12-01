@@ -506,3 +506,179 @@ fn competing_open_is_rejected_until_lock_holder_exits() {
     drop(spool);
     assert!(Spool::open(&root.0).is_ok());
 }
+
+#[test]
+fn a_legacy_archive_keeps_its_single_default_loader_without_a_v2_snapshot() {
+    let root = Root::new();
+    let spool = root.init();
+    let fleet = spool.loaders().unwrap();
+    assert_eq!(fleet.loaders, vec![id("drive-0")]);
+    assert_eq!(fleet.default_loader(), &id("drive-0"));
+    drop(spool);
+
+    // Reopening an untouched v1 archive never materializes a v2 file.
+    assert!(!root.0.join("retrieve/loaders.v2").exists());
+    let spool = root.reopen();
+    assert_eq!(spool.loaders().unwrap().loaders, vec![id("drive-0")]);
+}
+
+#[test]
+fn two_loaders_serve_distinct_volume_groups_with_independent_traces() {
+    let root = Root::new();
+    let spool = root.init();
+    let first = sealed(&spool, &[input("a", b"one"), input("b", b"two")]);
+    let second = id("second");
+    spool.roll_volume(&first, &second, None, normal()).unwrap();
+    append(
+        &spool,
+        &second,
+        "two",
+        &[input("c", b"three"), input("d", b"four")],
+    );
+    spool.seal_archive(&second, normal()).unwrap();
+    spool
+        .enqueue(&id("old-a"), &id("a"), &id("out-a"), Some(Tier::Bulk))
+        .unwrap();
+    spool
+        .enqueue(&id("old-b"), &id("b"), &id("out-b"), Some(Tier::Bulk))
+        .unwrap();
+    spool
+        .enqueue(&id("new-c"), &id("c"), &id("out-c"), Some(Tier::Rush))
+        .unwrap();
+    spool
+        .enqueue(&id("new-d"), &id("d"), &id("out-d"), Some(Tier::Rush))
+        .unwrap();
+    spool.add_loader(&id("drive-1"), normal()).unwrap();
+
+    let lanes = spool.pending_lanes(8).unwrap();
+    assert_eq!(lanes.len(), 2);
+    let by_loader: std::collections::BTreeMap<_, Vec<_>> = lanes
+        .iter()
+        .map(|(loader, items)| {
+            (
+                loader.as_str(),
+                items.iter().map(|item| item.id.as_str()).collect(),
+            )
+        })
+        .collect();
+    // Rush group on the default loader, bulk group handed to the second loader.
+    assert_eq!(by_loader["drive-0"], ["new-c", "new-d"]);
+    assert_eq!(by_loader["drive-1"], ["old-a", "old-b"]);
+
+    let batch = spool.stage_pending(8, normal()).unwrap();
+    assert_eq!(batch.failed(), 0);
+    let trace = batch.trace.metrics();
+    assert_eq!(trace.mounts, 2);
+    assert_eq!(trace.switches, 0);
+    for event in batch.trace.events() {
+        let (drive, volume) = match event {
+            coldspool::volume::Event::Mounted { drive, volume, .. }
+            | coldspool::volume::Event::Unmounted { drive, volume }
+            | coldspool::volume::Event::Seek { drive, volume, .. }
+            | coldspool::volume::Event::Read { drive, volume, .. } => (drive, volume),
+        };
+        let expected = if volume == &second {
+            "drive-0"
+        } else {
+            "drive-1"
+        };
+        assert_eq!(drive.as_str(), expected);
+    }
+    for (request, expected) in [
+        ("old-a", b"one".as_slice()),
+        ("old-b", b"two"),
+        ("new-c", b"three"),
+        ("new-d", b"four"),
+    ] {
+        spool.deliver(&id(request), normal()).unwrap();
+        let destination = spool.request(&id(request)).unwrap().destination;
+        assert_eq!(
+            std::fs::read(spool.delivery_path(&destination)).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_loader_reloading_another_volume_remeasures_seeks_from_the_new_head() {
+    let root = Root::new();
+    let spool = root.init();
+    let first = sealed(&spool, &[input("a", b"one")]);
+    let second = id("second");
+    spool.roll_volume(&first, &second, None, normal()).unwrap();
+    append(&spool, &second, "two", &[input("c", b"three")]);
+    spool.seal_archive(&second, normal()).unwrap();
+    spool
+        .enqueue(&id("r1"), &id("c"), &id("out-c"), Some(Tier::Rush))
+        .unwrap();
+    spool
+        .enqueue(&id("r2"), &id("a"), &id("out-a"), None)
+        .unwrap();
+    spool.add_loader(&id("drive-1"), normal()).unwrap();
+
+    // Two volume groups round-robin: rush on drive-0, standard on drive-1.
+    let batch = spool.stage_pending(4, normal()).unwrap();
+    let drives: Vec<_> = batch
+        .trace
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            coldspool::volume::Event::Seek {
+                drive, from, to, ..
+            } => Some((drive.as_str(), *from, *to)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        drives,
+        vec![
+            ("drive-0", 0, Layout::HEADER_BYTES),
+            ("drive-1", 0, Layout::HEADER_BYTES)
+        ]
+    );
+}
+
+#[test]
+fn failed_second_loader_init_keeps_the_openable_v1_layout_and_retries() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"archive payload")]);
+    spool.enqueue(&id("r"), &id("a"), &id("out"), None).unwrap();
+    assert!(matches!(
+        spool.add_loader(&id("drive-1"), fault(Stop::LoaderPublish)),
+        Err(Error::Interrupted(Stop::LoaderPublish))
+    ));
+    // No v2 state may be published by a failed initialization.
+    assert!(!root.0.join("retrieve/loaders.v2").exists());
+    drop(spool);
+
+    let spool = root.reopen();
+    assert_eq!(spool.loaders().unwrap().loaders, vec![id("drive-0")]);
+    // The pending ticket from the original queue continues on the default loader.
+    let batch = spool.stage_pending(1, normal()).unwrap();
+    assert_eq!(batch.results[0].state, State::Staged);
+    assert_eq!(batch.trace.metrics().mounts, 1);
+    spool.deliver(&id("r"), normal()).unwrap();
+
+    let fleet = spool.add_loader(&id("drive-1"), normal()).unwrap();
+    assert_eq!(fleet.loaders, vec![id("drive-0"), id("drive-1")]);
+    drop(spool);
+    let spool = root.reopen();
+    assert_eq!(
+        spool.loaders().unwrap().loaders,
+        vec![id("drive-0"), id("drive-1")]
+    );
+}
+
+#[test]
+fn duplicate_loader_ids_are_rejected_and_the_fleet_stays_valid() {
+    let root = Root::new();
+    let spool = root.init();
+    spool.add_loader(&id("drive-1"), normal()).unwrap();
+    assert!(spool.add_loader(&id("drive-1"), normal()).is_err());
+    assert!(spool.add_loader(&id("drive-0"), normal()).is_err());
+    assert_eq!(
+        spool.loaders().unwrap().loaders,
+        vec![id("drive-0"), id("drive-1")]
+    );
+}

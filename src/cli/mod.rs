@@ -13,6 +13,8 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
 
   init [--capacity BYTES] [--drive ID] [--batch-bytes BYTES]
   config
+  drive add ID
+  drive list
   volume create ID [--capacity BYTES]
   volume use ID
   volume list
@@ -79,8 +81,8 @@ pub(crate) fn run() -> Result<i32> {
             return Ok(0);
         }
         "init" => return init(&root, args),
-        "config" | "volume" | "archive" | "archive-receipt" | "catalog" | "retrieve" | "repair" => {
-        }
+        "config" | "drive" | "volume" | "archive" | "archive-receipt" | "catalog" | "retrieve"
+        | "repair" => {}
         _ => {
             return Err(Error::Invalid(format!(
                 "unknown command {command:?}; see coldspool --help"
@@ -99,7 +101,12 @@ pub(crate) fn run() -> Result<i32> {
                 "v1\tdrive={}\tcapacity={}\tbatch_bytes={}\twriter={writer}",
                 config.drive, config.default_capacity, config.max_batch_bytes
             );
+            for (index, loader) in spool.loaders()?.loaders.iter().enumerate() {
+                let role = if index == 0 { "default" } else { "added" };
+                println!("loader\t{role}\t{loader}");
+            }
         }
+        "drive" => drive(&spool, args, fault)?,
         "volume" => volume(&spool, args, fault)?,
         "archive" => archive(&spool, args, fault)?,
         "archive-receipt" => {
@@ -132,6 +139,30 @@ fn init(root: &Path, mut args: Arguments) -> Result<i32> {
     let spool = Spool::init(root, config)?;
     println!("initialized\tv1\t{}", spool.path().display());
     Ok(0)
+}
+
+fn drive(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
+    let command = args.required("drive action")?;
+    match command.as_str() {
+        "add" => {
+            let id: Id = args.parse("loader id")?;
+            args.finish()?;
+            let fleet = spool.add_loader(&id, fault)?;
+            for (index, loader) in fleet.loaders.iter().enumerate() {
+                let role = if index == 0 { "default" } else { "added" };
+                println!("loader\t{role}\t{loader}");
+            }
+        }
+        "list" => {
+            args.finish()?;
+            for (index, loader) in spool.loaders()?.loaders.iter().enumerate() {
+                let role = if index == 0 { "default" } else { "added" };
+                println!("loader\t{role}\t{loader}");
+            }
+        }
+        _ => return Err(Error::Invalid(format!("unknown drive action {command:?}"))),
+    }
+    Ok(())
 }
 
 fn volume(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
@@ -304,8 +335,11 @@ fn retrieve(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
         "plan" => {
             let limit = args.option("--limit")?.unwrap_or(usize::MAX);
             args.finish()?;
-            for item in spool.pending_order(limit)? {
-                output::request(&item);
+            for (loader, items) in spool.pending_lanes(limit)? {
+                for item in items {
+                    output::request(&item);
+                    println!("loader\t{loader}");
+                }
             }
         }
         "run" => {

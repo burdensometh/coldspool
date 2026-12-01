@@ -54,6 +54,7 @@ impl Drive {
     pub fn unmount(&mut self) {
         if let Some(mounted) = self.mounted.take() {
             self.trace.emit(Event::Unmounted {
+                drive: self.name.clone(),
                 volume: mounted.volume.info.id,
             });
         }
@@ -77,6 +78,7 @@ impl Drive {
             cursor: 0,
         });
         self.trace.emit(Event::Mounted {
+            drive: self.name.clone(),
             volume: id.clone(),
             index_bytes,
         });
@@ -96,7 +98,7 @@ impl Drive {
                 self.name, mounted.volume.info.id, ticket.location
             )));
         }
-        let result = mounted.read(ticket, &mut self.trace);
+        let result = mounted.read(ticket, &self.name, &mut self.trace);
         if result.is_err() {
             self.unmount();
         }
@@ -105,7 +107,12 @@ impl Drive {
 }
 
 impl Mounted {
-    fn read(&mut self, expected: &ReadTicket, trace: &mut Trace) -> Result<Vec<u8>> {
+    fn read(
+        &mut self,
+        expected: &ReadTicket,
+        drive_name: &Id,
+        trace: &mut Trace,
+    ) -> Result<Vec<u8>> {
         let target = &expected.location;
         let item = self
             .index
@@ -121,6 +128,7 @@ impl Mounted {
         if self.cursor != target.offset {
             seek(&mut self.volume.file, &self.volume.path, target.offset)?;
             trace.emit(Event::Seek {
+                drive: drive_name.clone(),
                 volume: target.volume.clone(),
                 from: self.cursor,
                 to: target.offset,
@@ -147,6 +155,7 @@ impl Mounted {
         let bytes = self.volume.payload(&record)?;
         self.cursor = target.end;
         trace.emit(Event::Read {
+            drive: drive_name.clone(),
             volume: target.volume.clone(),
             offset: target.offset,
             frame_bytes: target.span(),

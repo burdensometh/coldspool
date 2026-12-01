@@ -4,18 +4,22 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Mounted {
+        drive: Id,
         volume: Id,
         index_bytes: u64,
     },
     Unmounted {
+        drive: Id,
         volume: Id,
     },
     Seek {
+        drive: Id,
         volume: Id,
         from: u64,
         to: u64,
     },
     Read {
+        drive: Id,
         volume: Id,
         offset: u64,
         frame_bytes: u64,
@@ -55,6 +59,7 @@ impl Trace {
             Event::Mounted {
                 volume,
                 index_bytes,
+                ..
             } => {
                 self.metrics.mounts += 1;
                 self.metrics.index_bytes += index_bytes;
@@ -83,24 +88,53 @@ impl Trace {
         }
         self.events.push(event);
     }
+
+    /// Combine independently recorded loader traces, preserving the order in which
+    /// their events were supplied. Per-loader counters sum into fleet totals.
+    pub fn merge(traces: impl IntoIterator<Item = Trace>) -> Trace {
+        let mut merged = Trace::default();
+        for trace in traces {
+            merged.metrics.mounts += trace.metrics.mounts;
+            merged.metrics.switches += trace.metrics.switches;
+            merged.metrics.seeks += trace.metrics.seeks;
+            merged.metrics.seek_bytes += trace.metrics.seek_bytes;
+            merged.metrics.media_bytes += trace.metrics.media_bytes;
+            merged.metrics.payload_bytes += trace.metrics.payload_bytes;
+            merged.metrics.index_bytes += trace.metrics.index_bytes;
+            merged.events.extend(trace.events);
+        }
+        merged
+    }
 }
 
 impl fmt::Display for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Mounted {
+                drive,
                 volume,
                 index_bytes,
-            } => write!(f, "mount\t{volume}\tindex_bytes={index_bytes}"),
-            Self::Unmounted { volume } => write!(f, "unmount\t{volume}"),
-            Self::Seek { volume, from, to } => {
+            } => write!(
+                f,
+                "mount\tdrive={drive}\t{volume}\tindex_bytes={index_bytes}"
+            ),
+            Self::Unmounted { drive, volume } => {
+                write!(f, "unmount\tdrive={drive}\t{volume}")
+            }
+            Self::Seek {
+                drive,
+                volume,
+                from,
+                to,
+            } => {
                 write!(
                     f,
-                    "seek\t{volume}\tfrom={from}\tto={to}\tdistance={}",
+                    "seek\tdrive={drive}\t{volume}\tfrom={from}\tto={to}\tdistance={}",
                     from.abs_diff(*to)
                 )
             }
             Self::Read {
+                drive,
                 volume,
                 offset,
                 frame_bytes,
@@ -108,7 +142,7 @@ impl fmt::Display for Event {
             } => {
                 write!(
                     f,
-                    "read\t{volume}\toffset={offset}\tframe_bytes={frame_bytes}\tpayload_bytes={payload_bytes}"
+                    "read\tdrive={drive}\t{volume}\toffset={offset}\tframe_bytes={frame_bytes}\tpayload_bytes={payload_bytes}"
                 )
             }
         }

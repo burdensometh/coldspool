@@ -1,9 +1,11 @@
 mod drive;
+mod drive_set;
 mod format;
 mod media;
 mod trace;
 
 pub use drive::{Drive, ReadTicket};
+pub use drive_set::DriveSet;
 pub use format::{Layout, Location, Record, RecordKind, Watermark};
 pub(crate) use media::NewRecord;
 pub use media::{Media, TailSummary, VolumeInfo, VolumeState, WriteStats};

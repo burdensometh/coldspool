@@ -29,9 +29,18 @@ A snapshot has an exact `COLD-SPOOL-…-V1` header line, tab-delimited rows with
 | `ingest/writer.v1` | Active writer volume ID |
 | `catalog/objects.v1` | Original rows tagged A with key, generation, tier, length, digest, archive epoch, volume, extent, and operation. Each following M row records a move with key, generation, volume, extent and operation |
 | `retrieve/requests.v1` | Request ID, sequence, destination, tier, state, attempts, key, generation, volume, extent, length, digest and optional failure detail |
+| `retrieve/loaders.v2` | One loading-device identifier per row. Absent on a v1 archive, which then uses the single `config.v1` drive as its default loader |
 | `staging/REQUEST.v1` | Request ID and ticket. The payload is `staging/REQUEST.bin` |
 | `receipts/REQUEST.intent.v1` and `receipts/REQUEST.delivery.v1` | Request ID, destination ID and ticket |
 | `repair/OP.plan.v1` | Operation ID, tier, destination volume and archive epoch on the first row, followed by a source ticket |
 | `repair/OP.receipt.v1` | Operation ID and tier on the first row, followed by source and destination ticket rows |
 
 Extent fields are start and exclusive end. A ticket comprises key, generation, volume, extent, length and digest. Text state uses lowercase tier names. Missing empty catalog and queue snapshots represent an archive with no such entries yet. In `scripts/v1-roundtrip.sh`, the native writer creates a sealed volume, rolls the active writer, stops with an uncommitted tail on the next volume, and leaves unfinished retrievals. The script copies that state and reopens the copy using fresh native processes.
+
+## Loading devices (v2)
+
+A v1 archive runs one loading device whose identifier is the drive recorded in `config.v1`. Retrieval tickets in `requests.v1` pin a volume and extent and are independent of which loader physically serves them, so existing media and pending requests keep their original tickets unchanged when the fleet grows.
+
+Adding a loader publishes `retrieve/loaders.v2` (`COLD-SPOOL-…-V2` header, one loader ID per row, checksummed like every other snapshot). The first row is always the legacy default loader; subsequent rows are added devices. Until that file exists, every open treats the archive as a single-loader v1 layout. Publication is the only migration write: if loader initialization stops before publishing, no v2 file exists and the reopened archive still uses the old layout, so the migration can be retried.
+
+Each loader keeps its own mounted volume, head cursor and seek trace. A retrieval batch groups pending requests by tier and volume, orders groups by priority, then assigns whole volume groups to loaders round-robin, so two loaders can concurrently serve two sets of volumes without sharing a head position. Mounting a volume resets that loader's cursor to the volume head, so a reload measures seeks from offset zero on the newly mounted volume. Trace events carry the originating loader ID.

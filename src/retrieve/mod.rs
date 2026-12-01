@@ -1,14 +1,16 @@
+mod loaders;
 mod queue;
 mod schedule;
 
 use crate::{
     Error, Fault, Id, Result, Spool, Tier,
     staging::Delivered,
-    volume::{Drive, ReadTicket, Trace},
+    volume::{DriveSet, ReadTicket, Trace},
 };
 use std::fmt;
 
-pub use schedule::schedule;
+pub use loaders::LoaderFleet;
+pub use schedule::{fleet_schedule, schedule};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -141,42 +143,85 @@ impl Spool {
             .collect())
     }
 
-    pub fn stage_pending(&self, limit: usize, fault: Fault) -> Result<Batch> {
-        let work = self.pending_order(limit)?;
-        let mut queue = self.load_queue()?;
-        let mut drive = Drive::new(self.config().drive.clone());
-        let mut batch = Batch::default();
-        for item in work {
-            let current = queue.get_mut(&item.id)?;
-            let staged = self.stage_one(&item, &mut drive, fault);
-            current.state = match staged {
-                Ok(()) => State::Staged,
-                Err(error @ Error::Interrupted(_)) => return Err(error),
-                Err(error) => State::Failed(error.to_string()),
-            };
-            current.attempts = current.attempts.checked_add(1).ok_or_else(|| {
-                Error::Conflict(format!("attempt count exhausted for {}", current.id))
-            })?;
-            batch.results.push(Work {
-                request: current.id.clone(),
-                state: current.state.clone(),
-            });
-            self.save_queue(&queue)?;
+    /// The work lanes a `retrieve run` would use: one ordered request list per
+    /// loading device. With a single default loader this is the legacy schedule.
+    pub fn pending_lanes(&self, limit: usize) -> Result<Vec<(Id, Vec<Request>)>> {
+        if limit == 0 {
+            return Err(Error::Invalid("run limit must be positive".into()));
         }
-        drive.unmount();
-        batch.trace = drive.into_trace();
+        let queue = self.load_queue()?;
+        let fleet = self.loaders()?;
+        let mut taken = 0usize;
+        let mut lanes = Vec::with_capacity(fleet.loaders.len());
+        for (loader, members) in fleet_schedule(&queue.entries, &fleet.loaders) {
+            let remaining = limit - taken;
+            if remaining == 0 {
+                lanes.push((loader, Vec::new()));
+                continue;
+            }
+            let lane: Vec<Request> = members.into_iter().take(remaining).cloned().collect();
+            taken += lane.len();
+            lanes.push((loader, lane));
+        }
+        Ok(lanes)
+    }
+
+    pub fn stage_pending(&self, limit: usize, fault: Fault) -> Result<Batch> {
+        let lanes = self.pending_lanes(limit)?;
+        let mut queue = self.load_queue()?;
+        let media = self.media();
+        let mut drives = DriveSet::new(lanes.iter().map(|(loader, _)| loader.clone()));
+        let mut batch = Batch::default();
+        let mut order: Vec<Id> = Vec::new();
+        for (_, work) in &lanes {
+            for item in work {
+                order.push(item.id.clone());
+            }
+        }
+        for (loader, work) in lanes {
+            for item in work {
+                let current = queue.get_mut(&item.id)?;
+                let staged = self.stage_one(&item, &loader, &mut drives, &media, fault);
+                current.state = match staged {
+                    Ok(()) => State::Staged,
+                    Err(error @ Error::Interrupted(_)) => return Err(error),
+                    Err(error) => State::Failed(error.to_string()),
+                };
+                current.attempts = current.attempts.checked_add(1).ok_or_else(|| {
+                    Error::Conflict(format!("attempt count exhausted for {}", current.id))
+                })?;
+                batch.results.push(Work {
+                    request: current.id.clone(),
+                    state: current.state.clone(),
+                });
+                self.save_queue(&queue)?;
+            }
+        }
+        batch.results.sort_by_key(|work| {
+            order
+                .iter()
+                .position(|id| id == &work.request)
+                .expect("scheduled request")
+        });
+        batch.trace = Trace::merge(drives.into_traces());
         Ok(batch)
     }
 
-    fn stage_one(&self, item: &Request, drive: &mut Drive, fault: Fault) -> Result<()> {
+    fn stage_one(
+        &self,
+        item: &Request,
+        loader: &Id,
+        drives: &mut DriveSet,
+        media: &crate::volume::Media,
+        fault: Fault,
+    ) -> Result<()> {
         if self
             .staged(&item.id, &item.destination, &item.ticket)?
             .is_some()
         {
             return Ok(());
         }
-        drive.mount(&self.media(), &item.ticket.location.volume)?;
-        let bytes = drive.read(&item.ticket)?;
+        let bytes = drives.stage_lane(loader, media, &item.ticket)?;
         self.stage_bytes(&item.id, &item.destination, &item.ticket, &bytes, fault)?;
         Ok(())
     }
