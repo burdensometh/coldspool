@@ -1,5 +1,5 @@
-use super::{Catalog, Entry, Placement};
-use crate::{Asset, Error, Result, volume::Location, wire};
+use super::{Catalog, Entry, Placement, V1_POLICY};
+use crate::{Asset, Error, Id, Result, Tier, volume::Location, wire};
 use std::{
     collections::{BTreeMap, btree_map::Entry as MapEntry},
     fmt::Write,
@@ -21,37 +21,89 @@ pub(super) fn load(path: &Path) -> Result<Catalog> {
             .ok_or_else(|| Error::Corrupt("catalog row missing tag".into()))?;
         match tag {
             "A" => {
-                let [
-                    key,
-                    generation,
-                    tier,
-                    length,
-                    digest,
-                    archived_at,
-                    volume,
-                    offset,
-                    end,
-                    operation,
-                ] = wire::fields(contents)?;
-                let asset = decode_asset(key, generation)?;
-                let original = decode_location(volume, offset, end, operation)?;
-                let entry = Entry {
-                    asset: asset.clone(),
-                    tier: wire::parsed(tier, "archive tier")?,
-                    digest: wire::parsed(digest, "archive digest")?,
-                    length: wire::number(length, "archive bytes")?,
-                    archived_at: wire::number(archived_at, "archive timestamp")?,
-                    original,
-                    moves: Vec::new(),
+                // Original v1 rows carry ten fields and imply the built-in v1
+                // retention rule. Stamped rows append the policy id and the
+                // tier duration in days that explained their deadline.
+                let fields: Vec<&str> = contents.split('\t').collect();
+                let entry = match fields.as_slice() {
+                    [
+                        key,
+                        generation,
+                        tier,
+                        length,
+                        digest,
+                        archived_at,
+                        volume,
+                        offset,
+                        end,
+                        operation,
+                    ] => {
+                        let asset = decode_asset(key, generation)?;
+                        let tier: Tier = wire::parsed(tier, "archive tier")?;
+                        let original = decode_location(volume, offset, end, operation)?;
+                        Entry {
+                            asset: asset.clone(),
+                            tier,
+                            digest: wire::parsed(digest, "archive digest")?,
+                            length: wire::number(length, "archive bytes")?,
+                            archived_at: wire::number(archived_at, "archive timestamp")?,
+                            policy: Id::new(V1_POLICY).expect("v1 is a valid identifier"),
+                            retain_days: Catalog::legacy_duration(tier),
+                            policy_stamped: false,
+                            original,
+                            moves: Vec::new(),
+                        }
+                    }
+                    [
+                        key,
+                        generation,
+                        tier,
+                        length,
+                        digest,
+                        archived_at,
+                        volume,
+                        offset,
+                        end,
+                        operation,
+                        policy,
+                        retain_days,
+                    ] => {
+                        let asset = decode_asset(key, generation)?;
+                        let original = decode_location(volume, offset, end, operation)?;
+                        let retain_days = wire::number(retain_days, "retention duration days")?;
+                        if retain_days == 0 {
+                            return Err(Error::Corrupt(
+                                "catalog retention duration must be positive".into(),
+                            ));
+                        }
+                        Entry {
+                            asset: asset.clone(),
+                            tier: wire::parsed(tier, "archive tier")?,
+                            digest: wire::parsed(digest, "archive digest")?,
+                            length: wire::number(length, "archive bytes")?,
+                            archived_at: wire::number(archived_at, "archive timestamp")?,
+                            policy: wire::parsed(policy, "retention policy id")?,
+                            retain_days,
+                            policy_stamped: true,
+                            original,
+                            moves: Vec::new(),
+                        }
+                    }
+                    _ => {
+                        return Err(Error::Corrupt(format!(
+                            "catalog archive row has {} fields, expected 10 or 12",
+                            fields.len()
+                        )));
+                    }
                 };
-                match entries.entry(asset) {
+                match entries.entry(entry.asset.clone()) {
                     MapEntry::Vacant(target) => {
                         target.insert(entry);
                     }
-                    MapEntry::Occupied(entry) => {
+                    MapEntry::Occupied(existing) => {
                         return Err(Error::Corrupt(format!(
                             "duplicate catalog object {}",
-                            entry.key()
+                            existing.key()
                         )));
                     }
                 }
@@ -101,7 +153,7 @@ pub(super) fn save(path: &Path, catalog: &Catalog) -> Result<()> {
         let loc = &placement.location;
         writeln!(
             body,
-            "A\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "A\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             entry.asset.key,
             entry.asset.generation,
             entry.tier,
@@ -112,6 +164,8 @@ pub(super) fn save(path: &Path, catalog: &Catalog) -> Result<()> {
             loc.offset,
             loc.end,
             placement.operation,
+            entry.policy,
+            entry.retain_days,
         )
         .expect("string write");
         for placement in &entry.moves {

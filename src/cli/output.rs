@@ -68,7 +68,7 @@ pub(super) fn seal(receipt: &SealReceipt) {
 pub(super) fn entry(item: &Entry) {
     let retention = item.retention();
     println!(
-        "catalog\t{}\t{}\t{}\t{}\t{}\toriginal={}\tmoves={}\tarchived_at={}\tretain_until={}",
+        "catalog\t{}\t{}\t{}\t{}\t{}\toriginal={}\tmoves={}\tarchived_at={}\tpolicy={}\tretain_days={}\tretain_until={}",
         item.asset,
         item.preferred().location,
         item.tier,
@@ -77,6 +77,8 @@ pub(super) fn entry(item: &Entry) {
         item.original.location,
         item.moves.len(),
         item.archived_at,
+        retention.policy,
+        retention.retain_days,
         retention.until,
     );
 }

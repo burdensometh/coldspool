@@ -99,11 +99,13 @@ impl Spool {
             }
             config.write(&config_path)?;
         }
-        Ok(Self {
+        let spool = Self {
             root: root.to_owned(),
             config,
             _lock: lock,
-        })
+        };
+        spool.install_default_policies()?;
+        Ok(spool)
     }
 
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {

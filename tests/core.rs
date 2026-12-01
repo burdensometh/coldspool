@@ -1,5 +1,6 @@
 use coldspool::{
     Asset, Config, Digest, Error, Fault, Id, Spool, Stop, Tier,
+    catalog::{BackfillReport, RetentionPolicy, V1_POLICY},
     ingest::Input,
     retrieve::State,
     volume::{Drive, Layout, VolumeState},
@@ -505,4 +506,389 @@ fn competing_open_is_rejected_until_lock_holder_exits() {
     assert!(matches!(Spool::open(&root.0), Err(Error::Busy)));
     drop(spool);
     assert!(Spool::open(&root.0).is_ok());
+}
+
+fn sealed_at(spool: &Spool, name: &str, inputs: &[Input], epoch: u64) -> Id {
+    let volume = writer(spool, name, None);
+    let batch = id(&format!("batch-{name}"));
+    spool
+        .archive_batch_at(&volume, &batch, inputs, epoch, normal())
+        .unwrap();
+    spool.seal_archive(&volume, normal()).unwrap();
+    volume
+}
+
+#[test]
+fn new_archives_carry_the_active_policy_version_and_its_actual_durations() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed_at(
+        &spool,
+        "v1vol",
+        &[
+            Input {
+                key: id("rush-object"),
+                tier: Tier::Rush,
+                bytes: b"r".to_vec(),
+            },
+            input("std-object", b"s"),
+        ],
+        1_000,
+    );
+    let catalog = spool.catalog().unwrap();
+    let entry = catalog.latest(&id("std-object")).unwrap();
+    assert_eq!(entry.policy.as_str(), V1_POLICY);
+    assert_eq!(entry.retain_days, 90);
+    let retention = entry.retention();
+    assert_eq!(retention.policy.as_str(), "v1");
+    assert_eq!(retention.until, 1_000 + 90 * 86_400);
+
+    spool
+        .activate_policy(RetentionPolicy {
+            id: id("v2"),
+            active: false,
+            rush_days: 7,
+            standard_days: 60,
+            bulk_days: 180,
+        })
+        .unwrap();
+    let registry = spool.policies().unwrap();
+    assert_eq!(registry.active_id(), id("v2"));
+    assert_eq!(registry.policies().len(), 2);
+    assert!(!registry.policies()[0].active);
+    assert!(registry.policies()[1].active);
+
+    let second = id("v2vol");
+    spool.create_volume(&second, None).unwrap();
+    spool.use_volume(&second).unwrap();
+    spool
+        .archive_batch_at(
+            &second,
+            &id("batch-v2"),
+            &[input("std-object", b"second generation")],
+            2_000,
+            normal(),
+        )
+        .unwrap();
+    spool.seal_archive(&second, normal()).unwrap();
+
+    let catalog = spool.catalog().unwrap();
+    let first = catalog
+        .at_generation(&Asset::new(id("std-object"), 1).unwrap())
+        .unwrap();
+    let second_entry = catalog.latest(&id("std-object")).unwrap();
+    assert_eq!(second_entry.asset.generation, 2);
+    // Old generation keeps its original terms; the new one uses v2.
+    assert_eq!(first.policy.as_str(), "v1");
+    assert_eq!(first.retain_days, 90);
+    assert_eq!(second_entry.policy.as_str(), "v2");
+    assert_eq!(second_entry.retain_days, 60);
+    assert_eq!(second_entry.retention().until, 2_000 + 60 * 86_400);
+}
+
+#[test]
+fn activating_a_policy_requires_positive_bounded_durations_and_unique_versions() {
+    let root = Root::new();
+    let spool = root.init();
+    let duplicate = RetentionPolicy {
+        id: id("v1"),
+        active: false,
+        rush_days: 1,
+        standard_days: 2,
+        bulk_days: 3,
+    };
+    assert!(matches!(
+        spool.activate_policy(duplicate),
+        Err(Error::Conflict(_))
+    ));
+    let zero = RetentionPolicy {
+        id: id("bad"),
+        active: false,
+        rush_days: 0,
+        standard_days: 90,
+        bulk_days: 365,
+    };
+    assert!(matches!(
+        spool.activate_policy(zero),
+        Err(Error::Invalid(_))
+    ));
+    let huge = RetentionPolicy {
+        id: id("bad"),
+        active: false,
+        rush_days: 1,
+        standard_days: 90,
+        bulk_days: 365_001,
+    };
+    assert!(matches!(
+        spool.activate_policy(huge),
+        Err(Error::Invalid(_))
+    ));
+    // The failed activations left v1 active.
+    assert_eq!(spool.policies().unwrap().active_id().as_str(), V1_POLICY);
+}
+
+#[test]
+fn backfill_stamps_legacy_rows_without_changing_identity_or_tickets() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = sealed_at(
+        &spool,
+        "old",
+        &[input("a", b"one"), input("b", b"two")],
+        10_000,
+    );
+    // Rewrite the catalog into the original ten-field v1 shape to simulate a
+    // pre-versioning archive.
+    let legacy_path = spool.path().join("catalog/objects.v1");
+    let legacy = std::fs::read_to_string(&legacy_path).unwrap();
+    let mut body_lines: Vec<String> = Vec::new();
+    for line in legacy.lines() {
+        if let Some(rest) = line.strip_prefix("A\t") {
+            let mut fields: Vec<&str> = rest.split('\t').collect();
+            assert_eq!(fields.len(), 12);
+            fields.truncate(10);
+            body_lines.push(format!("A\t{}", fields.join("\t")));
+        } else if line.starts_with("M\t") {
+            body_lines.push(line.to_owned());
+        }
+    }
+    let body = body_lines.join("\n");
+    let full = format!("COLD-SPOOL-CATALOG-V1\n{body}\n");
+    let checksum = Digest::of(full.as_bytes());
+    std::fs::write(&legacy_path, format!("{full}SHA256\t{checksum}\n")).unwrap();
+    drop(spool);
+
+    let spool = root.reopen();
+    let catalog = spool.catalog().unwrap();
+    let before = catalog.latest(&id("a")).unwrap();
+    assert_eq!(before.policy.as_str(), V1_POLICY);
+    assert_eq!(before.retain_days, 90);
+    let ticket_before = before.ticket();
+    let original_placement = before.original.clone();
+
+    // A bounded run stops early and stays resumable.
+    let first = spool.backfill_retention(1, normal()).unwrap();
+    assert_eq!(
+        first,
+        BackfillReport {
+            stamped: 1,
+            scanned: 1,
+            finished: false,
+        }
+    );
+    assert!(spool.path().join("catalog/backfill.v1").exists());
+    // The stamped row now persists explicit policy provenance.
+    let text = std::fs::read_to_string(&legacy_path).unwrap();
+    let stamped_row = text
+        .lines()
+        .find(|line| line.starts_with("A\t") && line.ends_with("\tv1\t90"))
+        .unwrap();
+    assert!(stamped_row.contains("\tv1\t90"));
+
+    let resumed = spool.backfill_retention(usize::MAX, normal()).unwrap();
+    // Cumulative stamp count covers both legacy entries; the second run only
+    // visited the two entries remaining from the resumable cursor.
+    assert_eq!(resumed.stamped, 2);
+    assert_eq!(resumed.scanned, 2);
+    assert_eq!(resumed.finished, true);
+    assert!(!spool.path().join("catalog/backfill.v1").exists());
+
+    // A rerun after completion changes nothing.
+    let again = spool.backfill_retention(usize::MAX, normal()).unwrap();
+    assert_eq!(again.stamped, 2);
+    assert_eq!(again.scanned, 2);
+    assert!(again.finished);
+
+    let catalog = spool.catalog().unwrap();
+    let after = catalog.latest(&id("a")).unwrap();
+    assert_eq!(after.policy.as_str(), V1_POLICY);
+    assert_eq!(after.retain_days, 90);
+    assert_eq!(after.retention().until, 10_000 + 90 * 86_400);
+    // Identity, placement and retrieval ticket are untouched.
+    assert_eq!(after.original, original_placement);
+    assert_eq!(after.ticket(), ticket_before);
+    assert_eq!(after.asset, Asset::new(id("a"), 1).unwrap());
+    let mut drive = Drive::new(id("drive-0"));
+    drive.mount(&spool.media(), &volume).unwrap();
+    assert_eq!(drive.read(&after.ticket()).unwrap(), b"one");
+}
+
+#[test]
+fn interrupted_backfill_resumes_and_never_recomputes_newer_policy_entries() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed_at(
+        &spool,
+        "old",
+        &[
+            input("legacy-1", b"a"),
+            input("legacy-2", b"b"),
+            input("legacy-3", b"c"),
+        ],
+        5_000,
+    );
+    let catalog_path = spool.path().join("catalog/objects.v1");
+    let strip = || {
+        let text = std::fs::read_to_string(&catalog_path).unwrap();
+        let mut body_lines: Vec<String> = Vec::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("A\t") {
+                let mut fields: Vec<&str> = rest.split('\t').collect();
+                fields.truncate(10);
+                body_lines.push(format!("A\t{}", fields.join("\t")));
+            } else if line.starts_with("M\t") {
+                body_lines.push(line.to_owned());
+            }
+        }
+        let body = body_lines.join("\n");
+        let full = format!("COLD-SPOOL-CATALOG-V1\n{body}\n");
+        let checksum = Digest::of(full.as_bytes());
+        std::fs::write(&catalog_path, format!("{full}SHA256\t{checksum}\n")).unwrap();
+    };
+    strip();
+
+    // Controlled stop after the first durable catalog batch. The journal was
+    // written before the stamp, so resume restarts exactly on this entry and
+    // its idempotent stamp does not double-count.
+    let err = spool.backfill_retention(usize::MAX, fault(Stop::BackfillBatch));
+    assert!(matches!(err, Err(Error::Interrupted(Stop::BackfillBatch))));
+    let journal = spool
+        .backfill_journal()
+        .load()
+        .unwrap()
+        .expect("backfill journal persisted");
+    assert_eq!(journal.stamped, 0);
+    assert_eq!(journal.last_asset, Asset::new(id("legacy-1"), 1).unwrap());
+
+    // While the backfill is paused, activate v2 and seal a new object. Its
+    // provenance must survive the resumed backfill untouched.
+    spool
+        .activate_policy(RetentionPolicy {
+            id: id("v2"),
+            active: false,
+            rush_days: 11,
+            standard_days: 22,
+            bulk_days: 33,
+        })
+        .unwrap();
+    let fresh = id("fresh");
+    spool.create_volume(&fresh, None).unwrap();
+    spool.use_volume(&fresh).unwrap();
+    spool
+        .archive_batch_at(
+            &fresh,
+            &id("fresh-batch"),
+            &[input("new-object", b"new")],
+            6_000,
+            normal(),
+        )
+        .unwrap();
+    spool.seal_archive(&fresh, normal()).unwrap();
+
+    let resumed = spool.backfill_retention(usize::MAX, normal()).unwrap();
+    // All four catalog rows now carry explicit provenance: the three legacy
+    // entries stamped by the backfill plus the v2 object sealed during pause.
+    assert_eq!(resumed.stamped, 4);
+    assert!(resumed.finished);
+
+    let catalog = spool.catalog().unwrap();
+    for name in ["legacy-1", "legacy-2", "legacy-3"] {
+        let entry = catalog.latest(&id(name)).unwrap();
+        assert_eq!(entry.policy.as_str(), V1_POLICY);
+        assert_eq!(entry.retain_days, 90);
+    }
+    let new_entry = catalog.latest(&id("new-object")).unwrap();
+    assert_eq!(new_entry.policy.as_str(), "v2");
+    assert_eq!(new_entry.retain_days, 22);
+    assert_eq!(new_entry.retention().until, 6_000 + 22 * 86_400);
+}
+
+#[test]
+fn past_deadline_entries_remain_retrievable_and_keep_their_original_terms() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = sealed_at(&spool, "old", &[input("a", b"data")], 1_000);
+    let catalog = spool.catalog().unwrap();
+    let entry = catalog.latest(&id("a")).unwrap();
+    let retention = entry.retention();
+    assert_eq!(
+        retention.state_at(1_000 + 90 * 86_400 - 1),
+        coldspool::catalog::RetentionState::Retained
+    );
+    assert_eq!(
+        retention.state_at(1_000 + 90 * 86_400),
+        coldspool::catalog::RetentionState::PastDeadline
+    );
+
+    spool
+        .enqueue(&id("late"), &id("a"), &id("out"), None)
+        .unwrap();
+    spool.stage_pending(1, normal()).unwrap();
+    let delivered = spool.deliver(&id("late"), normal()).unwrap();
+    assert_eq!(delivered.ticket.location.volume, volume);
+    assert_eq!(
+        std::fs::read(spool.delivery_path(&id("out"))).unwrap(),
+        b"data"
+    );
+}
+
+#[test]
+fn an_archive_without_a_policy_file_still_reads_as_v1() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed_at(&spool, "vol", &[input("a", b"x")], 100);
+    std::fs::remove_file(spool.path().join("catalog/policies.v1")).unwrap();
+    drop(spool);
+
+    let spool = root.reopen();
+    let registry = spool.policies().unwrap();
+    assert_eq!(registry.active_id().as_str(), V1_POLICY);
+    let catalog = spool.catalog().unwrap();
+    let entry = catalog.latest(&id("a")).unwrap();
+    assert_eq!(entry.retention().until, 100 + 90 * 86_400);
+    // Sealing on the legacy archive stamps the built-in v1 policy.
+    let next = id("next");
+    spool.create_volume(&next, None).unwrap();
+    spool.use_volume(&next).unwrap();
+    spool
+        .archive_batch_at(&next, &id("b2"), &[input("b", b"y")], 200, normal())
+        .unwrap();
+    spool.seal_archive(&next, normal()).unwrap();
+    let catalog = spool.catalog().unwrap();
+    let entry = catalog.latest(&id("b")).unwrap();
+    assert_eq!(entry.policy.as_str(), V1_POLICY);
+    assert_eq!(entry.retain_days, 90);
+    drop(catalog);
+    // Backfill works on the legacy archive and writes the journal there.
+    let report = spool.backfill_retention(usize::MAX, normal()).unwrap();
+    assert!(report.finished);
+}
+
+#[test]
+fn rearchive_preserves_the_retention_provenance_of_the_entry() {
+    let root = Root::new();
+    let spool = root.init();
+    spool
+        .activate_policy(RetentionPolicy {
+            id: id("v2"),
+            active: false,
+            rush_days: 7,
+            standard_days: 60,
+            bulk_days: 180,
+        })
+        .unwrap();
+    let source = sealed_at(&spool, "src", &[input("a", b"same bytes")], 3_000);
+    let destination = id("dst");
+    spool.create_volume(&destination, None).unwrap();
+    let asset = Asset::new(id("a"), 1).unwrap();
+    spool
+        .rearchive(&id("move"), &asset, &destination, normal())
+        .unwrap();
+    let catalog = spool.catalog().unwrap();
+    let entry = catalog.at_generation(&asset).unwrap();
+    assert_eq!(entry.policy.as_str(), "v2");
+    assert_eq!(entry.retain_days, 60);
+    assert_eq!(entry.original.location.volume, source);
+    assert_eq!(entry.preferred().location.volume, destination);
+    assert_eq!(entry.retention().until, 3_000 + 60 * 86_400);
 }

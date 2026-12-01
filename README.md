@@ -29,7 +29,19 @@ coldspool --root /tmp/archive retrieve deliver req-1
 coldspool --root /tmp/archive retrieve audit req-1
 ```
 
-Delivery is at `/tmp/archive/delivered/out-1.bin`. A later generation leaves existing request tickets pinned. By default a new request uses the object's latest sealed generation and its archive tier. Priority is rush, standard, then bulk. Within a tier, volumes are grouped by the earliest queued member and each volume's reads are sorted by media offset. Each batch starts a fresh drive session. Trace events show each data seek and successful physical read, including reads whose payload checksum then failed. Index bytes read when mounting are reported separately. Retention dates are advisory and use the archive timestamp with v1 tier durations of 30, 90 and 365 days, respectively.
+Delivery is at `/tmp/archive/delivered/out-1.bin`. A later generation leaves existing request tickets pinned. By default a new request uses the object's latest sealed generation and its archive tier. Priority is rush, standard, then bulk. Within a tier, volumes are grouped by the earliest queued member and each volume's reads are sorted by media offset. Each batch starts a fresh drive session. Trace events show each data seek and successful physical read, including reads whose payload checksum then failed. Index bytes read when mounting are reported separately. Retention dates are advisory and never block retrieval: even an object past its deadline can still be staged and delivered.
+
+## Versioned retention
+
+Each catalog entry records the retention policy version that produced its deadline and the tier duration in days in effect when the entry was sealed. The built-in `v1` policy assigns 30, 90 and 365 days to rush, standard and bulk, counted from the archive timestamp. `catalog policy list` shows every registered version and which one is active; `catalog policy activate VERSION --rush D --standard D --bulk D` appends a new version and makes it active for objects sealed from then on. Activating a rule never changes existing entries: an old object keeps explaining its original deadline, while a newly sealed object displays the new version and its actual durations in `catalog list`, `catalog get`, `catalog history` and `catalog retention EPOCH`.
+
+```sh
+coldspool --root /tmp/archive catalog policy list
+coldspool --root /tmp/archive catalog policy activate v2 --rush 14 --standard 120 --bulk 730
+coldspool --root /tmp/archive catalog backfill --limit 256
+```
+
+Entries written before policy versioning have implicit `v1` provenance. `catalog backfill` rewrites those legacy rows in catalog order so they explicitly name the `v1` rule source and their original retention duration, without changing any generation, placement, digest, archive timestamp or retrieval ticket. It writes a resumable cursor to `catalog/backfill.v1` before each entry and atomically swaps the catalog after every stamp, so an interrupted or `--limit`ed run continues where it stopped; reaching the end clears the cursor and later runs are no-ops. Objects archived while a backfill is paused already carry explicit provenance and are never recomputed or overwritten. The `backfill-batch` and `backfill-journal` fault points bound the durable steps for testing resume.
 
 ## Recovery and bounded effects
 

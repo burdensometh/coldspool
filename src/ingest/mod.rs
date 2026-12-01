@@ -252,7 +252,8 @@ impl Spool {
         }
         let (records, writes) = self.media().seal(volume, fault)?;
         let mut catalog = self.catalog()?;
-        let newly_published = catalog.insert_sealed(&records)?;
+        let policy = self.policies()?.active().clone();
+        let newly_published = catalog.insert_sealed(&records, &policy)?;
         if newly_published != 0 {
             self.store_catalog(&catalog)?;
         }

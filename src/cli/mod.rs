@@ -25,6 +25,9 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   catalog get KEY
   catalog history KEY
   catalog retention EPOCH
+  catalog policy list
+  catalog policy activate VERSION --rush DAYS --standard DAYS --bulk DAYS
+  catalog backfill [--limit COUNT]
   retrieve enqueue REQUEST KEY DESTINATION [--tier rush|standard|bulk]
   retrieve plan [--limit COUNT]
   retrieve run [--limit COUNT] [--trace]
@@ -109,7 +112,7 @@ pub(crate) fn run() -> Result<i32> {
                 output::record(&record);
             }
         }
-        "catalog" => catalog(&spool, args)?,
+        "catalog" => catalog(&spool, args, fault)?,
         "retrieve" => return retrieve(&spool, args, fault),
         "repair" => return repair(&spool, args, fault),
         _ => unreachable!("validated top-level command"),
@@ -241,7 +244,7 @@ fn archive(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
     Ok(())
 }
 
-fn catalog(spool: &Spool, mut args: Arguments) -> Result<()> {
+fn catalog(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
     let action = args.required("catalog action")?;
     let catalog = spool.catalog()?;
     match action.as_str() {
@@ -276,16 +279,73 @@ fn catalog(spool: &Spool, mut args: Arguments) -> Result<()> {
             for entry in catalog.entries() {
                 let policy = entry.retention();
                 println!(
-                    "retention\t{}\t{}\t{}\tarchived_at={}\tretain_until={}",
+                    "retention\t{}\t{}\t{}\tpolicy={}\tretain_days={}\tarchived_at={}\tretain_until={}",
                     entry.asset,
                     entry.tier,
                     policy.state_at(epoch),
+                    policy.policy,
+                    policy.retain_days,
                     policy.archived_at,
                     policy.until,
                 );
             }
         }
+        "policy" => policy(&spool, args)?,
+        "backfill" => {
+            let limit = args.option("--limit")?.unwrap_or(usize::MAX);
+            args.finish()?;
+            let report = spool.backfill_retention(limit, fault)?;
+            println!(
+                "backfill\tstamped={}\tscanned={}\tfinished={}",
+                report.stamped, report.scanned, report.finished,
+            );
+        }
         _ => return Err(Error::Invalid(format!("unknown catalog action {action:?}"))),
+    }
+    Ok(())
+}
+
+fn policy(spool: &Spool, mut args: Arguments) -> Result<()> {
+    let action = args.required("catalog policy action")?;
+    match action.as_str() {
+        "list" => {
+            args.finish()?;
+            for policy in spool.policies()?.policies() {
+                println!(
+                    "policy\t{}\t{}\trush_days={}\tstandard_days={}\tbulk_days={}",
+                    policy.id,
+                    if policy.active { "active" } else { "inactive" },
+                    policy.rush_days,
+                    policy.standard_days,
+                    policy.bulk_days,
+                );
+            }
+        }
+        "activate" => {
+            let id: Id = args.parse("retention policy version")?;
+            let rush: Option<u64> = args.option("--rush")?;
+            let standard: Option<u64> = args.option("--standard")?;
+            let bulk: Option<u64> = args.option("--bulk")?;
+            args.finish()?;
+            let (rush, standard, bulk) = match (rush, standard, bulk) {
+                (Some(rush), Some(standard), Some(bulk)) => (rush, standard, bulk),
+                _ => {
+                    return Err(Error::Invalid(
+                        "policy activate requires --rush, --standard and --bulk days".into(),
+                    ));
+                }
+            };
+            let policy = coldspool::catalog::RetentionPolicy {
+                id,
+                active: false,
+                rush_days: rush,
+                standard_days: standard,
+                bulk_days: bulk,
+            };
+            let registry = spool.activate_policy(policy)?;
+            println!("policy\t{}\tactive", registry.active_id());
+        }
+        _ => return Err(Error::Invalid(format!("unknown policy action {action:?}"))),
     }
     Ok(())
 }

@@ -27,11 +27,21 @@ A snapshot has an exact `COLD-SPOOL-…-V1` header line, tab-delimited rows with
 | `volumes/ID.watermark` | Volume ID, committed record count, committed data end and sealed end or a dash |
 | `volumes/ID.retired` | Logically retired volume ID |
 | `ingest/writer.v1` | Active writer volume ID |
-| `catalog/objects.v1` | Original rows tagged A with key, generation, tier, length, digest, archive epoch, volume, extent, and operation. Each following M row records a move with key, generation, volume, extent and operation |
+| `catalog/objects.v1` | Original rows tagged A with key, generation, tier, length, digest, archive epoch, volume, extent, operation and optional retention policy id plus tier duration in days. Each following M row records a move with key, generation, volume, extent and operation |
+| `catalog/policies.v1` | One row per retention policy version: id, active marker and rush, standard and bulk durations in days. Exactly one row is active |
+| `catalog/backfill.v1` | One resumable backfill cursor: next catalog asset, stamped count and scanned count. Absent when no backfill is in progress |
 | `retrieve/requests.v1` | Request ID, sequence, destination, tier, state, attempts, key, generation, volume, extent, length, digest and optional failure detail |
 | `staging/REQUEST.v1` | Request ID and ticket. The payload is `staging/REQUEST.bin` |
 | `receipts/REQUEST.intent.v1` and `receipts/REQUEST.delivery.v1` | Request ID, destination ID and ticket |
 | `repair/OP.plan.v1` | Operation ID, tier, destination volume and archive epoch on the first row, followed by a source ticket |
 | `repair/OP.receipt.v1` | Operation ID and tier on the first row, followed by source and destination ticket rows |
 
-Extent fields are start and exclusive end. A ticket comprises key, generation, volume, extent, length and digest. Text state uses lowercase tier names. Missing empty catalog and queue snapshots represent an archive with no such entries yet. In `scripts/v1-roundtrip.sh`, the native writer creates a sealed volume, rolls the active writer, stops with an uncommitted tail on the next volume, and leaves unfinished retrievals. The script copies that state and reopens the copy using fresh native processes.
+Extent fields are start and exclusive end. A ticket comprises key, generation, volume, extent, length and digest. Text state uses lowercase tier names. Missing empty catalog and queue snapshots represent an archive with no such entries yet.
+
+### Retention provenance
+
+Retention deadlines are advisory: an object past its deadline remains retrievable. A catalog `A` row written by the original v1 release has ten identity fields and no trailing retention fields; when read it is understood to carry the built-in `v1` rule (30, 90 and 365 days for rush, standard and bulk, counted from the archive epoch) until the retention backfill stamps it. Stamped rows, and every row written by a policy-versioning release, append two fields: the policy id that produced the deadline and the tier duration in days that was in effect when the entry was sealed. A catalog may therefore mix ten- and twelve-field rows while a backfill is in progress; the extra fields are provenance only and never change an entry's generation, placements, digest, archive epoch or retrieval ticket.
+
+`catalog policy activate` appends a new version to `policies.v1` and makes it the sole active rule for entries sealed afterwards; existing entries keep the version and duration they were sealed with. The built-in `v1` policy always exists and is implied when `policies.v1` is absent on an older archive. `catalog backfill` stamps legacy rows in catalog order, persisting its cursor before each entry and atomically rewriting the catalog after each stamp, so a stopped or bounded run resumes without recomputing rows that already carry explicit provenance, including objects archived while the backfill was paused.
+
+In `scripts/v1-roundtrip.sh`, the native writer creates a sealed volume, rolls the active writer, stops with an uncommitted tail on the next volume, and leaves unfinished retrievals. The script copies that state and reopens the copy using fresh native processes.
