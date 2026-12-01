@@ -50,6 +50,24 @@ impl Trace {
         &self.events
     }
 
+    /// Sum of head movement emitted by seek events on one volume.
+    ///
+    /// A mount starts the head at position zero without emitting a seek, so the
+    /// first access after mounting contributes its full offset.
+    pub fn seek_bytes_on(&self, volume: &Id) -> u64 {
+        self.events
+            .iter()
+            .map(|event| match event {
+                Event::Seek {
+                    volume: target,
+                    from,
+                    to,
+                } if target == volume => from.abs_diff(*to),
+                _ => 0,
+            })
+            .sum()
+    }
+
     pub(super) fn emit(&mut self, event: Event) {
         match &event {
             Event::Mounted {

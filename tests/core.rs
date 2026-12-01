@@ -506,3 +506,326 @@ fn competing_open_is_rejected_until_lock_holder_exits() {
     drop(spool);
     assert!(Spool::open(&root.0).is_ok());
 }
+
+// A sealed volume of six equal payloads. Requests that skip one record between
+// members force a non-zero seek, since adjacent records read for free.
+fn wheel(spool: &Spool) -> (Id, Vec<coldspool::volume::Record>) {
+    let volume = writer(spool, "wheel", None);
+    let payloads: Vec<Input> = (0..6)
+        .map(|n| input(&format!("r{n}"), format!("p{n}{n}").as_bytes()))
+        .collect();
+    append(spool, &volume, "batch", &payloads);
+    spool.seal_archive(&volume, normal()).unwrap();
+    let records = spool.media().records(&volume).unwrap();
+    (volume, records)
+}
+
+#[test]
+fn budgeted_round_takes_until_exact_fit_then_defers_the_rest_untouched() {
+    let root = Root::new();
+    let spool = root.init();
+    let (volume, records) = wheel(&spool);
+    // r0 -> r2 -> r4 each skip a record, so every read past the first seeks.
+    spool
+        .enqueue(&id("a"), &id("r0"), &id("out-a"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("b"), &id("r2"), &id("out-b"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("c"), &id("r4"), &id("out-c"), None)
+        .unwrap();
+    let a = records[0].location.offset;
+
+    // A fresh mount resets the head to zero, so "a" alone costs its full
+    // offset. A budget equal to that admits "a" exactly (spent == budget) and
+    // the first member that would exceed it, plus the rest, defer.
+    let batch = spool.stage_round(a, normal()).unwrap();
+    let round = batch.round.clone().expect("a round was scoped");
+    assert_eq!(round.volume, volume);
+    assert_eq!(
+        round
+            .members
+            .iter()
+            .map(|member| member.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    assert_eq!(batch.results.len(), 1);
+    assert_eq!(batch.results[0].request, id("a"));
+    assert_eq!(batch.results[0].state, State::Staged);
+    assert_eq!(batch.deferred, [id("b"), id("c")]);
+    assert_eq!(batch.spent, a);
+    assert_eq!(batch.remaining, 0);
+    assert_eq!(batch.trace.seek_bytes_on(&volume), batch.spent);
+
+    // Deferred members stay pending and never count an attempt.
+    assert_eq!(spool.request(&id("b")).unwrap().state, State::Pending);
+    assert_eq!(spool.request(&id("b")).unwrap().attempts, 0);
+    assert_eq!(spool.request(&id("c")).unwrap().attempts, 0);
+    assert_eq!(spool.request(&id("a")).unwrap().attempts, 1);
+
+    // A resumed execution re-mounts, so "b" costs its own offset from zero; "c"
+    // then needs a real seek across r3 and defers under the same budget.
+    let b = records[2].location.offset;
+    let second = spool.stage_round(b, normal()).unwrap();
+    assert_eq!(second.results.len(), 1);
+    assert_eq!(second.results[0].request, id("b"));
+    assert_eq!(second.spent, b);
+    assert_eq!(second.deferred, [id("c")]);
+    assert_eq!(spool.request(&id("c")).unwrap().attempts, 0);
+}
+
+#[test]
+fn resumed_round_keeps_its_membership_and_excludes_later_arrivals() {
+    let root = Root::new();
+    let spool = root.init();
+    let (_volume, records) = wheel(&spool);
+    spool
+        .enqueue(&id("a"), &id("r0"), &id("out-a"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("b"), &id("r2"), &id("out-b"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("c"), &id("r4"), &id("out-c"), None)
+        .unwrap();
+    let (a, b, c) = (
+        records[0].location.offset,
+        records[2].location.offset,
+        records[4].location.offset,
+    );
+
+    // First execution scopes round 1 and, on budget a, stages only "a".
+    let first = spool.stage_round(a, normal()).unwrap();
+    let round_one = first.round.clone().unwrap();
+    assert_eq!(first.deferred, [id("b"), id("c")]);
+
+    // A later request on the same volume is a new arrival, not a member.
+    spool
+        .enqueue(&id("d"), &id("r5"), &id("out-d"), Some(Tier::Rush))
+        .unwrap();
+
+    // Reopening with its own budget resumes round 1 and never admits "d".
+    let second = spool.stage_round(b, normal()).unwrap();
+    assert_eq!(second.round.as_ref().unwrap().sequence, round_one.sequence);
+    assert_eq!(second.round.as_ref().unwrap().members, round_one.members);
+    assert_eq!(second.results.len(), 1);
+    assert_eq!(second.results[0].request, id("b"));
+    assert_eq!(second.spent, b);
+    assert_eq!(second.deferred, [id("c")]);
+    assert_eq!(spool.request(&id("d")).unwrap().state, State::Pending);
+
+    // Round 1 exhausts with "c"; the next execution opens a fresh round for "d".
+    let third = spool.stage_round(c, normal()).unwrap();
+    assert_eq!(third.results[0].request, id("c"));
+    assert!(third.deferred.is_empty());
+    let fourth = spool
+        .stage_round(records[5].location.offset, normal())
+        .unwrap();
+    let round_two = fourth.round.clone().unwrap();
+    assert_eq!(round_two.sequence, round_one.sequence + 1);
+    assert_eq!(round_two.members, [id("d")]);
+    assert_eq!(fourth.results[0].request, id("d"));
+}
+
+#[test]
+fn plan_matches_the_execution_budget_and_changes_no_state() {
+    let root = Root::new();
+    let spool = root.init();
+    let (_volume, records) = wheel(&spool);
+    spool
+        .enqueue(&id("a"), &id("r0"), &id("out-a"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("b"), &id("r2"), &id("out-b"), None)
+        .unwrap();
+    let a = records[0].location.offset;
+
+    // A plan that models exact-fit admission reports the same split as a run,
+    // and leaves the queue and round file untouched.
+    let plan = spool.plan_round(a).unwrap();
+    let round = plan.round.clone().unwrap();
+    assert!(!plan.resuming);
+    assert_eq!(round.members, [id("a"), id("b")]);
+    assert!(plan.items[0].taken);
+    assert!(!plan.items[1].taken);
+    assert_eq!(plan.spent, a);
+    assert_eq!(plan.remaining, 0);
+    assert!(
+        spool
+            .requests()
+            .unwrap()
+            .iter()
+            .all(|item| item.state == State::Pending && item.attempts == 0)
+    );
+
+    let batch = spool.stage_round(a, normal()).unwrap();
+    assert_eq!(batch.round.as_ref().unwrap().members, round.members);
+    assert_eq!(batch.deferred, [id("b")]);
+    assert_eq!(batch.spent, plan.spent);
+    assert_eq!(batch.remaining, plan.remaining);
+}
+
+#[test]
+fn the_first_overrun_defers_every_later_member_even_a_zero_cost_one() {
+    let root = Root::new();
+    let spool = root.init();
+    let (_volume, records) = wheel(&spool);
+    // Stage "c" durably but crash before the queue transition, mimicking an
+    // interrupted run. It stays pending yet already holds its staged bytes, so
+    // its next read would cost nothing.
+    spool
+        .enqueue(&id("c"), &id("r5"), &id("out-c"), None)
+        .unwrap();
+    assert!(matches!(
+        spool.stage_pending(1, fault(Stop::StageReceipt)),
+        Err(Error::Interrupted(Stop::StageReceipt))
+    ));
+    assert_eq!(spool.request(&id("c")).unwrap().state, State::Pending);
+    spool
+        .enqueue(&id("a"), &id("r0"), &id("out-a"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("b"), &id("r3"), &id("out-b"), None)
+        .unwrap();
+    let a = records[0].location.offset;
+
+    // Scope order is by media offset: a, b, c. With a budget of a, "b" is the
+    // first member to overrun, so "c" defers too despite costing zero now.
+    let batch = spool.stage_round(a, normal()).unwrap();
+    let round = batch.round.clone().unwrap();
+    assert_eq!(
+        round.members.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    assert_eq!(batch.results.len(), 1);
+    assert_eq!(batch.results[0].request, id("a"));
+    assert_eq!(batch.deferred, [id("b"), id("c")]);
+    assert_eq!(batch.spent, a);
+    // "c" was never attempted even though its bytes were already staged.
+    assert_eq!(spool.request(&id("c")).unwrap().attempts, 0);
+}
+
+#[test]
+fn zero_budget_is_rejected_before_any_round_is_scoped() {
+    let root = Root::new();
+    let spool = root.init();
+    let (_volume, _records) = wheel(&spool);
+    spool
+        .enqueue(&id("a"), &id("r0"), &id("out-a"), None)
+        .unwrap();
+    assert!(matches!(
+        spool.stage_round(0, normal()),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(spool.plan_round(0), Err(Error::Invalid(_))));
+    // No round file was written, so a later valid budget still numbers round 1.
+    let batch = spool.stage_round(1, normal()).unwrap();
+    assert_eq!(batch.round.unwrap().sequence, 1);
+}
+
+#[test]
+fn plan_and_run_agree_when_a_staged_member_precedes_a_pending_one() {
+    let root = Root::new();
+    let spool = root.init();
+    let (_volume, records) = wheel(&spool);
+    // Stage "b" (r2) durably, then interrupt before the queue transition so it
+    // is pinned but still pending and already holds its bytes.
+    spool
+        .enqueue(&id("b"), &id("r2"), &id("out-b"), None)
+        .unwrap();
+    assert!(matches!(
+        spool.stage_pending(1, fault(Stop::StageReceipt)),
+        Err(Error::Interrupted(Stop::StageReceipt))
+    ));
+    spool
+        .enqueue(&id("a"), &id("r0"), &id("out-a"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("c"), &id("r4"), &id("out-c"), None)
+        .unwrap();
+    let r0 = records[0].location.offset;
+    let r2 = records[2].location.offset;
+    let r4 = records[4].location.offset;
+
+    // Scope order is by offset: a (r0), b (r2), c (r4). "b" is staged and
+    // costs nothing, so with budget r0 both "a" and the free "b" are admitted;
+    // "c" then needs a real seek across r3 and is the first to overrun.
+    let plan = spool.plan_round(r0).unwrap();
+    assert_eq!(
+        plan.round
+            .as_ref()
+            .unwrap()
+            .members
+            .iter()
+            .map(|m| m.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    assert!(plan.items[0].taken);
+    assert_eq!(plan.items[0].cost, r0);
+    assert_eq!(plan.items[1].cost, 0);
+    assert!(plan.items[1].staged);
+    assert!(plan.items[1].taken);
+    assert!(!plan.items[2].taken);
+    let batch = spool.stage_round(r0, normal()).unwrap();
+    assert_eq!(batch.spent, plan.spent);
+    assert_eq!(batch.remaining, plan.remaining);
+    assert_eq!(
+        batch.deferred,
+        plan.items
+            .iter()
+            .filter(|item| !item.taken)
+            .map(|item| item.request.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(batch.deferred, [id("c")]);
+    // Confirm the offsets we asserted are distinct and ordered as expected.
+    assert!(r0 < r2 && r2 < r4);
+}
+
+#[test]
+fn an_interrupted_budgeted_run_resumes_the_same_round_after_reopen() {
+    let root = Root::new();
+    let spool = root.init();
+    let (_volume, records) = wheel(&spool);
+    spool
+        .enqueue(&id("a"), &id("r0"), &id("out-a"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("b"), &id("r2"), &id("out-b"), None)
+        .unwrap();
+    let r0 = records[0].location.offset;
+
+    // Stop after the first member's durable receipt, before its queue update.
+    assert!(matches!(
+        spool.stage_round(r0, fault(Stop::StageReceipt)),
+        Err(Error::Interrupted(Stop::StageReceipt))
+    ));
+    drop(spool);
+
+    let spool = root.reopen();
+    // The round survived the exit and is still round 1 with both members.
+    let plan = spool.plan_round(r0).unwrap();
+    assert!(plan.resuming);
+    assert_eq!(plan.round.as_ref().unwrap().sequence, 1);
+    assert_eq!(plan.round.as_ref().unwrap().members, [id("a"), id("b")]);
+
+    // The first member is now free (already staged); the second needs its seek.
+    let r2 = records[2].location.offset;
+    let batch = spool.stage_round(r2, normal()).unwrap();
+    assert_eq!(batch.round.as_ref().unwrap().sequence, 1);
+    assert_eq!(
+        batch
+            .results
+            .iter()
+            .map(|w| w.request.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    // Selected movement is the single real seek to "b"; "a" rode free.
+    assert_eq!(batch.spent, r2);
+    assert_eq!(batch.remaining, 0);
+    assert!(batch.deferred.is_empty());
+}

@@ -3,7 +3,7 @@ use coldspool::{
     catalog::Entry,
     ingest::SealReceipt,
     repair::{Inspection, Receipt, RetirePlan},
-    retrieve::{Request, State},
+    retrieve::{BudgetBatch, Request, RoundPlan, State},
     staging::Delivered,
     volume::{Record, Trace, VolumeInfo},
 };
@@ -101,6 +101,55 @@ pub(super) fn failure(state: &State) -> String {
         State::Failed(message) => format!("\tdetail={}", message.replace(['\t', '\n', '\r'], " ")),
         _ => String::new(),
     }
+}
+
+pub(super) fn budget_batch(batch: &BudgetBatch) {
+    if let Some(round) = &batch.round {
+        println!(
+            "round\t{}\t{}\tmembers={}",
+            round.sequence,
+            round.volume,
+            round.members.len()
+        );
+    }
+    for work in &batch.results {
+        println!(
+            "work\t{}\t{}{}",
+            work.request,
+            work.state,
+            failure(&work.state)
+        );
+    }
+    for id in &batch.deferred {
+        println!("deferred\t{id}");
+    }
+    println!(
+        "budget\tbudget={}\tspent={}\tremaining={}",
+        batch.budget, batch.spent, batch.remaining
+    );
+}
+
+pub(super) fn round_plan(plan: &RoundPlan) {
+    if let Some(round) = &plan.round {
+        println!(
+            "round\t{}\t{}\tmembers={}\tresuming={}",
+            round.sequence,
+            round.volume,
+            round.members.len(),
+            plan.resuming,
+        );
+    }
+    for item in &plan.items {
+        let action = if item.taken { "take" } else { "defer" };
+        println!(
+            "plan\t{}\t{}\toffset={}\tcost={}\tstaged={}",
+            item.request, action, item.offset, item.cost, item.staged
+        );
+    }
+    println!(
+        "budget\tbudget={}\tspent={}\tremaining={}",
+        plan.budget, plan.spent, plan.remaining
+    );
 }
 
 pub(super) fn trace(trace: &Trace, details: bool) {

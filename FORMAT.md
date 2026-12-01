@@ -29,9 +29,10 @@ A snapshot has an exact `COLD-SPOOL-…-V1` header line, tab-delimited rows with
 | `ingest/writer.v1` | Active writer volume ID |
 | `catalog/objects.v1` | Original rows tagged A with key, generation, tier, length, digest, archive epoch, volume, extent, and operation. Each following M row records a move with key, generation, volume, extent and operation |
 | `retrieve/requests.v1` | Request ID, sequence, destination, tier, state, attempts, key, generation, volume, extent, length, digest and optional failure detail |
+| `retrieve/round.v1` | A counter row `N` with the next round sequence, then, while a round is open, a header row `R` with its sequence and single volume followed by one `M` row per member request in read order |
 | `staging/REQUEST.v1` | Request ID and ticket. The payload is `staging/REQUEST.bin` |
 | `receipts/REQUEST.intent.v1` and `receipts/REQUEST.delivery.v1` | Request ID, destination ID and ticket |
 | `repair/OP.plan.v1` | Operation ID, tier, destination volume and archive epoch on the first row, followed by a source ticket |
 | `repair/OP.receipt.v1` | Operation ID and tier on the first row, followed by source and destination ticket rows |
 
-Extent fields are start and exclusive end. A ticket comprises key, generation, volume, extent, length and digest. Text state uses lowercase tier names. Missing empty catalog and queue snapshots represent an archive with no such entries yet. In `scripts/v1-roundtrip.sh`, the native writer creates a sealed volume, rolls the active writer, stops with an uncommitted tail on the next volume, and leaves unfinished retrievals. The script copies that state and reopens the copy using fresh native processes.
+Extent fields are start and exclusive end. A ticket comprises key, generation, volume, extent, length and digest. Text state uses lowercase tier names. Missing empty catalog and queue snapshots represent an archive with no such entries yet. A missing `retrieve/round.v1` means no round has ever been scoped. In `scripts/v1-roundtrip.sh`, the native writer creates a sealed volume, rolls the active writer, stops with an uncommitted tail on the next volume, and leaves unfinished retrievals. The script copies that state and reopens the copy using fresh native processes.

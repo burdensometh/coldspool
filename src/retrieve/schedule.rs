@@ -1,6 +1,6 @@
 use super::{Request, State};
 use crate::{Id, Tier};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn schedule(requests: &[Request]) -> Vec<&Request> {
     let mut grouped: BTreeMap<(Tier, &Id), Vec<&Request>> = BTreeMap::new();
@@ -25,5 +25,27 @@ pub fn schedule(requests: &[Request]) -> Vec<&Request> {
         members.sort_by_key(|item| (item.ticket.location.offset, item.sequence));
         work.extend(members);
     }
+    work
+}
+
+/// Order the pending members of a frozen round on one volume.
+///
+/// Only identifiers in `members` participate; later arrivals are excluded even
+/// when they share the volume. Members are ordered by their media offset and
+/// then their queue sequence, matching the per-volume read order of `schedule`.
+pub(super) fn order_round<'a>(
+    requests: &'a [Request],
+    volume: &Id,
+    members: &BTreeSet<Id>,
+) -> Vec<&'a Request> {
+    let mut work: Vec<&Request> = requests
+        .iter()
+        .filter(|item| {
+            item.state == State::Pending
+                && item.ticket.location.volume == *volume
+                && members.contains(&item.id)
+        })
+        .collect();
+    work.sort_by_key(|item| (item.ticket.location.offset, item.sequence));
     work
 }

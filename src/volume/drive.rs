@@ -47,6 +47,18 @@ impl Drive {
         &self.trace
     }
 
+    /// Current head position when mounted on `volume`.
+    ///
+    /// A freshly mounted volume reports zero. `None` means the drive is not
+    /// mounted there, so the next access first mounts and then seeks from the
+    /// start of the volume.
+    pub fn head_position(&self, volume: &Id) -> Option<u64> {
+        self.mounted
+            .as_ref()
+            .filter(|mounted| mounted.volume.info.id == *volume)
+            .map(|mounted| mounted.cursor)
+    }
+
     pub fn into_trace(self) -> Trace {
         self.trace
     }

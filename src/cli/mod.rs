@@ -26,8 +26,8 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   catalog history KEY
   catalog retention EPOCH
   retrieve enqueue REQUEST KEY DESTINATION [--tier rush|standard|bulk]
-  retrieve plan [--limit COUNT]
-  retrieve run [--limit COUNT] [--trace]
+  retrieve plan [--limit COUNT] [--budget BYTES]
+  retrieve run [--limit COUNT] [--trace] [--budget BYTES]
   retrieve list
   retrieve status REQUEST
   retrieve deliver REQUEST
@@ -303,27 +303,47 @@ fn retrieve(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
         }
         "plan" => {
             let limit = args.option("--limit")?.unwrap_or(usize::MAX);
+            let budget = args.option("--budget")?;
             args.finish()?;
-            for item in spool.pending_order(limit)? {
-                output::request(&item);
+            if let Some(budget) = budget {
+                output::round_plan(&spool.plan_round(budget)?);
+            } else {
+                for item in spool.pending_order(limit)? {
+                    output::request(&item);
+                }
             }
         }
         "run" => {
             let limit = args.option("--limit")?.unwrap_or(usize::MAX);
+            let budget = args.option("--budget")?;
             let trace = args.flag("--trace")?;
             args.finish()?;
-            let batch = spool.stage_pending(limit, fault)?;
-            for work in &batch.results {
-                println!(
-                    "work\t{}\t{}{}",
-                    work.request,
-                    work.state,
-                    output::failure(&work.state)
-                );
-            }
-            output::trace(&batch.trace, trace);
-            if batch.failed() != 0 {
-                return Ok(1);
+            if let Some(budget) = budget {
+                if limit != usize::MAX {
+                    return Err(Error::Invalid(
+                        "--limit cannot be combined with --budget".into(),
+                    ));
+                }
+                let batch = spool.stage_round(budget, fault)?;
+                output::budget_batch(&batch);
+                output::trace(&batch.trace, trace);
+                if batch.failed() != 0 {
+                    return Ok(1);
+                }
+            } else {
+                let batch = spool.stage_pending(limit, fault)?;
+                for work in &batch.results {
+                    println!(
+                        "work\t{}\t{}{}",
+                        work.request,
+                        work.state,
+                        output::failure(&work.state)
+                    );
+                }
+                output::trace(&batch.trace, trace);
+                if batch.failed() != 0 {
+                    return Ok(1);
+                }
             }
         }
         "list" => {
