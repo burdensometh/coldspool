@@ -105,8 +105,16 @@ pub(crate) fn run() -> Result<i32> {
         "archive-receipt" => {
             let (volume, batch) = archive_ids(&mut args)?;
             args.finish()?;
-            for record in spool.archive_receipt(&volume, &batch)? {
-                output::record(&record);
+            let (records, scans) = spool.archive_receipt_scanned(&volume, &batch)?;
+            println!(
+                "receipt\t{}\t{}\trecords={}\tframes_read={}",
+                volume,
+                batch,
+                records.len(),
+                scans.frames_read
+            );
+            for record in &records {
+                output::record(record);
             }
         }
         "catalog" => catalog(&spool, args)?,
@@ -226,7 +234,7 @@ fn archive(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
         spool.archive_batch(&volume, &batch, &inputs, fault)?
     };
     println!(
-        "archive\t{}\t{}\talready_committed={}\trecords={}\tmedia_syncs={}\tmetadata_updates={}\tbytes_written={}",
+        "archive\t{}\t{}\talready_committed={}\trecords={}\tmedia_syncs={}\tmetadata_updates={}\tbytes_written={}\tframes_read={}",
         receipt.volume,
         receipt.batch,
         receipt.already_committed,
@@ -234,6 +242,7 @@ fn archive(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
         receipt.writes.media_syncs,
         receipt.writes.metadata_updates,
         receipt.writes.bytes_written,
+        receipt.scans.frames_read,
     );
     for record in &receipt.records {
         output::record(record);

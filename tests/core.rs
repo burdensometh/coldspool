@@ -499,6 +499,45 @@ fn rearchive_preserves_receipts_and_only_retires_after_pinned_reads() {
 }
 
 #[test]
+fn partial_auxiliary_loss_rebuilds_only_what_is_needed() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(&spool, &volume, "a", &[input("a", b"one")]);
+    append(&spool, &volume, "b", &[input("b", b"two")]);
+    append(&spool, &volume, "c", &[input("c", b"three")]);
+    let frames = spool.media().info(&volume).unwrap().watermark.records;
+    assert_eq!(frames, 3);
+
+    // Remove one batch file while leaving the keys snapshot: the next request for that batch
+    // must notice the missing reference and rescan once, then be bounded again.
+    fs::remove_file(root.0.join(".aux").join("first").join("b.v1")).unwrap();
+    let (_, scans) = spool
+        .archive_receipt_scanned(&volume, &id("b"))
+        .unwrap();
+    assert_eq!(scans.frames_read, frames);
+    let (_, scans) = spool
+        .archive_receipt_scanned(&volume, &id("b"))
+        .unwrap();
+    assert_eq!(scans.frames_read, 0);
+
+    // A corrupt keys snapshot likewise falls back to a single rebuild rather than erroring.
+    fs::write(root.0.join(".aux").join("first.keys.v1"), b"garbage").unwrap();
+    let receipt = spool
+        .archive_batch_at(&volume, &id("d"), &[input("d", b"four")], 4, normal())
+        .unwrap();
+    assert_eq!(receipt.scans.frames_read, frames);
+    assert_eq!(
+        spool
+            .archive_batch_at(&volume, &id("d"), &[input("d", b"four")], 5, normal())
+            .unwrap()
+            .scans
+            .frames_read,
+        0
+    );
+}
+
+#[test]
 fn competing_open_is_rejected_until_lock_holder_exits() {
     let root = Root::new();
     let spool = root.init();
@@ -506,3 +545,163 @@ fn competing_open_is_rejected_until_lock_holder_exits() {
     drop(spool);
     assert!(Spool::open(&root.0).is_ok());
 }
+
+#[test]
+fn repeats_and_old_receipts_stop_reading_history_frames() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    // Many prior batches: a full rescan would read every committed frame.
+    for round in 0..24u32 {
+        append(
+            &spool,
+            &volume,
+            &format!("seed{round}"),
+            &[input(&format!("old{round}"), b"payload")],
+        );
+    }
+    let prior_frames = spool.media().info(&volume).unwrap().watermark.records;
+    assert!(prior_frames >= 24);
+
+    // A fresh batch commits and then a repeat plus an old receipt read zero history frames.
+    let fresh = [input("new", b"fresh")];
+    let receipt = spool
+        .archive_batch_at(&volume, &id("fresh"), &fresh, 77, normal())
+        .unwrap();
+    assert_eq!(receipt.scans.frames_read, 0);
+    let repeat = spool
+        .archive_batch_at(&volume, &id("fresh"), &fresh, 88, normal())
+        .unwrap();
+    assert!(repeat.already_committed);
+    assert_eq!(repeat.scans.frames_read, 0);
+    assert_eq!(repeat.records, receipt.records);
+
+    for round in [0u32, 11, 23] {
+        let (records, scans) = spool
+            .archive_receipt_scanned(&volume, &id(&format!("seed{round}")))
+            .unwrap();
+        assert_eq!(scans.frames_read, 0);
+        assert_eq!(records[0].asset.key.as_str(), format!("old{round}"));
+    }
+
+    // Same-batch different-input rejection is preserved even without rereading history.
+    assert!(matches!(
+        spool.archive_batch_at(&volume, &id("fresh"), &[input("new", b"other")], 99, normal()),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn derived_state_is_rebuilt_from_confirmed_frames_after_loss() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(&spool, &volume, "one", &[input("a", b"one")]);
+    append(&spool, &volume, "two", &[input("b", b"two")]);
+    // Simulate a native v1 volume with no auxiliary records.
+    fs::remove_dir_all(root.0.join(".aux")).unwrap();
+
+    let (records, scans) = spool
+        .archive_receipt_scanned(&volume, &id("one"))
+        .unwrap();
+    assert_eq!(scans.frames_read, 2, "cold lookup must scan committed frames");
+    assert_eq!(records.len(), 1);
+    // The rebuild is now established, so the next lookup reads no frames.
+    let (_, scans) = spool
+        .archive_receipt_scanned(&volume, &id("two"))
+        .unwrap();
+    assert_eq!(scans.frames_read, 0);
+
+    // A cold append likewise rescans once, then resumes bounded reads.
+    fs::remove_dir_all(root.0.join(".aux")).unwrap();
+    let receipt = spool
+        .archive_batch_at(&volume, &id("three"), &[input("c", b"three")], 5, normal())
+        .unwrap();
+    assert!(!receipt.already_committed);
+    assert_eq!(receipt.scans.frames_read, 2, "cold append rescans prior frames");
+    assert_eq!(
+        spool
+            .archive_batch_at(&volume, &id("three"), &[input("c", b"three")], 6, normal())
+            .unwrap()
+            .scans
+            .frames_read,
+        0
+    );
+    assert_eq!(spool.media().info(&volume).unwrap().watermark.records, 3);
+}
+
+#[test]
+fn unconfirmed_tail_never_answers_a_receipt_across_watermark_boundary() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(&spool, &volume, "confirmed", &[input("a", b"kept")]);
+    // Interrupt after writing an uncommitted frame body, before the watermark commit.
+    assert!(matches!(
+        spool.archive_batch_at(
+            &volume,
+            &id("tail"),
+            &[input("b", b"lost")],
+            7,
+            fault(Stop::AppendBody)
+        ),
+        Err(Error::Interrupted(Stop::AppendBody))
+    ));
+    drop(spool);
+    let spool = root.reopen();
+
+    // Confirmed batch is answered by index without a scan; the trailing frame is not a record.
+    let (kept, scans) = spool
+        .archive_receipt_scanned(&volume, &id("confirmed"))
+        .unwrap();
+    assert_eq!(scans.frames_read, 0);
+    assert_eq!(kept.len(), 1);
+    assert!(spool.archive_receipt(&volume, &id("tail")).is_err());
+    let inspection = spool.inspect_volume(&volume).unwrap();
+    assert_eq!(inspection.info.watermark.records, 1);
+    assert_eq!(inspection.tail.complete_frames, 1);
+    assert_eq!(spool.trim_volume(&volume).unwrap(), inspection.tail.bytes);
+
+    // After the tail is discarded the interrupted id may commit normally.
+    append(&spool, &volume, "tail", &[input("b", b"retry")]);
+    assert_eq!(
+        spool.archive_receipt(&volume, &id("tail")).unwrap()[0].length,
+        5
+    );
+}
+
+#[test]
+fn a_commit_survives_a_stop_after_watermark_without_losing_the_batch() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(&spool, &volume, "prior", &[input("a", b"old")]);
+    let fresh = [input("b", b"new")];
+    // Commit the watermark, then stop before the caller sees a receipt.
+    assert!(matches!(
+        spool.archive_batch_at(&volume, &id("fresh"), &fresh, 42, fault(Stop::AppendWatermark)),
+        Err(Error::Interrupted(Stop::AppendWatermark))
+    ));
+    drop(spool);
+    let spool = root.reopen();
+
+    // The successful batch is not lost and its receipt needs no history rescan.
+    let (records, scans) = spool
+        .archive_receipt_scanned(&volume, &id("fresh"))
+        .unwrap();
+    assert_eq!(scans.frames_read, 0);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].asset.generation, 1);
+    let retried = spool
+        .archive_batch_at(&volume, &id("fresh"), &fresh, 9, normal())
+        .unwrap();
+    assert!(retried.already_committed);
+    assert_eq!(retried.records, records);
+    assert_eq!(retried.scans.frames_read, 0);
+    // The prior batch is unaffected.
+    assert_eq!(
+        spool.media().info(&volume).unwrap().watermark.records,
+        2
+    );
+}
+

@@ -1,5 +1,6 @@
 use super::{
     Layout, Location, MAX_VOLUME, MIN_VOLUME, Record, RecordKind, Watermark,
+    aux::{self, AuxState},
     format::{Header, IndexEntry, decode_index, encode_index, encode_record, read_record},
     seek,
 };
@@ -8,6 +9,43 @@ use std::{fs::File, io::Read, path::PathBuf};
 
 const MARK_HEADER: &str = "COLD-SPOOL-WATERMARK-V1";
 const RETIRED_HEADER: &str = "COLD-SPOOL-RETIRED-V1";
+
+/// Count of committed frames actually read from volume media during an operation. Auxiliary
+/// index reads are not media frames and are not included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    pub frames_read: u64,
+}
+
+/// Committed-state view used to plan an append or answer a batch receipt without rereading the
+/// volume. `batch` holds the committed records for the requested batch, if any.
+pub(crate) struct Preflight {
+    state: AuxState,
+    batch: Vec<Record>,
+    scan: ScanStats,
+}
+
+impl Preflight {
+    fn new(state: AuxState, batch: Vec<Record>, scan: ScanStats) -> Self {
+        Self { state, batch, scan }
+    }
+
+    pub(crate) fn committed_batch(&self) -> &[Record] {
+        &self.batch
+    }
+
+    pub(crate) fn highest_generations(&self) -> &std::collections::BTreeMap<Id, u64> {
+        &self.state.keys
+    }
+
+    pub(crate) fn copy_records(&self) -> u64 {
+        self.state.copies
+    }
+
+    pub(crate) fn scans(&self) -> ScanStats {
+        self.scan
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeState {
@@ -74,6 +112,7 @@ pub struct WriteStats {
 #[derive(Clone, Debug)]
 pub struct Media {
     path: PathBuf,
+    root: PathBuf,
 }
 
 pub(super) struct OpenVolume {
@@ -84,7 +123,15 @@ pub(super) struct OpenVolume {
 
 impl Media {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path }
+        let root = path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.clone());
+        Self { path, root }
+    }
+
+    fn root(&self) -> &std::path::Path {
+        &self.root
     }
 
     pub fn media_path(&self, volume: &Id) -> PathBuf {
@@ -227,12 +274,84 @@ impl Media {
             .map(|scanned| scanned.into_iter().map(|(record, _)| record).collect())
     }
 
+    /// Load the derived state for `id`, rebuilding it from committed media frames only when it
+    /// is absent or stale. On a steady-state open volume this reads no committed frames.
+    fn ensure_state(&self, opened: &mut OpenVolume) -> Result<(AuxState, ScanStats)> {
+        let id = opened.info.id.clone();
+        if let Some(state) = aux::load(self.root(), &id, opened.info.watermark)? {
+            return Ok((state, ScanStats::default()));
+        }
+        let watermark = opened.info.watermark;
+        let (records, stats) = opened.scan_records()?;
+        let state = aux::rebuild(self.root(), &id, watermark, records)?;
+        Ok((state, stats))
+    }
+
+    /// Read the derived summary of committed frames plus the records committed under one batch.
+    /// The returned [`ScanStats`] counts committed frames actually read from media during this
+    /// call. It is zero when the derived state could be used without a rescan.
+    ///
+    /// The per-batch fast path applies to an open (unsealed) volume, whose frames have no native
+    /// index. A sealed volume keeps the original behavior and revalidates against its seal index.
+    pub(crate) fn preflight(&self, id: &Id, batch: &Id) -> Result<Preflight> {
+        let mut opened = self.open_validated(id, false)?;
+        if opened.info.state() == VolumeState::Sealed {
+            return opened.preflight_sealed(batch);
+        }
+        let (state, scan) = self.ensure_state(&mut opened)?;
+        let watermark = opened.info.watermark;
+        let records = match aux::load_batch(self.root(), id, batch, watermark) {
+            Ok(Some(records)) => records,
+            Ok(None) => {
+                if aux::batch_count(self.root(), id)? != state.batches {
+                    return self.rebuild_and_read(&mut opened, batch);
+                }
+                Vec::new()
+            }
+            Err(error) if aux::rebuildable(&error) => {
+                return self.rebuild_and_read(&mut opened, batch);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Preflight::new(state, records, scan))
+    }
+
+    fn rebuild_and_read(&self, opened: &mut OpenVolume, batch: &Id) -> Result<Preflight> {
+        let id = opened.info.id.clone();
+        let watermark = opened.info.watermark;
+        let (records, scan) = opened.scan_records()?;
+        let state = aux::rebuild(self.root(), &id, watermark, records)?;
+        let batch_records =
+            aux::load_batch(self.root(), &id, batch, watermark)?.unwrap_or_default();
+        Ok(Preflight::new(state, batch_records, scan))
+    }
+
+    fn ensure_writable_state(&self, opened: &mut OpenVolume) -> Result<(AuxState, ScanStats)> {
+        if opened.info.state() == VolumeState::Sealed {
+            return Err(Error::Conflict(format!(
+                "volume {} is already sealed",
+                opened.info.id
+            )));
+        }
+        let id = opened.info.id.clone();
+        let watermark = opened.info.watermark;
+        if let Some(state) = aux::load(self.root(), &id, watermark)? {
+            return Ok((state, ScanStats::default()));
+        }
+        let (records, scan) = opened.scan_records()?;
+        let state = aux::rebuild(self.root(), &id, watermark, records)?;
+        Ok((state, scan))
+    }
+
+    /// Write a batch and commit its watermark. `prior` is the derived summary obtained from the
+    /// same committed state this call observes; it is only used to extend the auxiliary index
+    /// after the watermark commit, so an interrupted body never becomes visible.
     pub(crate) fn append(
         &self,
         id: &Id,
         pending: &[NewRecord<'_>],
         fault: Fault,
-    ) -> Result<(Vec<Record>, WriteStats)> {
+    ) -> Result<(Vec<Record>, WriteStats, ScanStats)> {
         if pending.is_empty() {
             return Err(Error::Invalid(
                 "an archive batch requires at least one object".into(),
@@ -240,6 +359,14 @@ impl Media {
         }
         let mut opened = self.open_validated(id, true)?;
         opened.require_writable()?;
+        let watermark = opened.info.watermark;
+        let prior = self.ensure_writable_state(&mut opened)?;
+        let (state, scan) = prior;
+        if state.records != watermark.records || state.data_end != watermark.data_end {
+            return Err(Error::Corrupt(
+                "derived state disagrees with the watermark before appending".into(),
+            ));
+        }
         let mut offset = opened.info.watermark.data_end;
         let mut records = Vec::with_capacity(pending.len());
         for item in pending {
@@ -288,17 +415,19 @@ impl Media {
         }
         stats.bytes_written = offset - data_start;
         fault.check(Stop::AppendBody)?;
-        self.store_mark(
-            id,
-            Watermark {
-                records: count,
-                data_end: offset,
-                sealed_end: None,
-            },
-        )?;
+        let committed = Watermark {
+            records: count,
+            data_end: offset,
+            sealed_end: None,
+        };
+        self.store_mark(id, committed)?;
         stats.metadata_updates += 1;
+        // The watermark commit is the authority. Extending the derived index afterwards means a
+        // stop before the watermark leaves the old snapshot stale, and a stop here leaves it stale
+        // relative to the new watermark; either way the next open rebuilds from confirmed frames.
+        let _ = aux::record_append(self.root(), id, &state, committed, &records);
         fault.check(Stop::AppendWatermark)?;
-        Ok((records, stats))
+        Ok((records, stats, scan))
     }
 
     pub(crate) fn seal(&self, id: &Id, fault: Fault) -> Result<(Vec<Record>, WriteStats)> {
@@ -423,6 +552,30 @@ pub struct TailSummary {
 }
 
 impl OpenVolume {
+    fn preflight_sealed(&mut self, batch: &Id) -> Result<Preflight> {
+        let index = self.index()?;
+        let scan = ScanStats {
+            frames_read: self.info.watermark.records,
+        };
+        let mut records = Vec::new();
+        for (record, _) in self.scan(Some(&index))? {
+            if record.kind == RecordKind::Archive && record.operation == *batch {
+                records.push(record);
+            }
+        }
+        Ok(Preflight::new(
+            AuxState {
+                records: self.info.watermark.records,
+                data_end: self.info.watermark.data_end,
+                batches: 0,
+                copies: 0,
+                keys: std::collections::BTreeMap::new(),
+            },
+            records,
+            scan,
+        ))
+    }
+
     pub(super) fn index(&mut self) -> Result<Vec<IndexEntry>> {
         let watermark = self.info.watermark;
         let end = watermark
@@ -480,6 +633,16 @@ impl OpenVolume {
             )));
         }
         Ok(result)
+    }
+
+    /// Read every committed frame starting at the header. Used only to establish state when the
+    /// derived index is absent or stale, or by operations that must independently verify media.
+    fn scan_records(&mut self) -> Result<(Vec<Record>, ScanStats)> {
+        let scanned = self.scan(None)?;
+        let stats = ScanStats {
+            frames_read: scanned.len() as u64,
+        };
+        Ok((scanned.into_iter().map(|(record, _)| record).collect(), stats))
     }
 
     pub(super) fn payload(&mut self, record: &Record) -> Result<Vec<u8>> {

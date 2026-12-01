@@ -35,3 +35,17 @@ A snapshot has an exact `COLD-SPOOL-…-V1` header line, tab-delimited rows with
 | `repair/OP.receipt.v1` | Operation ID and tier on the first row, followed by source and destination ticket rows |
 
 Extent fields are start and exclusive end. A ticket comprises key, generation, volume, extent, length and digest. Text state uses lowercase tier names. Missing empty catalog and queue snapshots represent an archive with no such entries yet. In `scripts/v1-roundtrip.sh`, the native writer creates a sealed volume, rolls the active writer, stops with an uncommitted tail on the next volume, and leaves unfinished retrievals. The script copies that state and reopens the copy using fresh native processes.
+
+## Derived open-volume index
+
+An open volume has frames but no sealed index. To avoid re-reading every committed frame on each append or receipt lookup, the writer maintains a derived auxiliary index under `.aux/`:
+
+| Location | Data rows |
+| --- | --- |
+| `.aux/ID.keys.v1` | `V` header row with volume, committed record count, committed data end, batch file count and copy count, then one `K` row per original object key with its highest committed generation |
+| `.aux/ID/BATCH.v1` | `V` header row with volume, batch id, record count after commit, data end after commit and row count, then one `R` row per committed record under that operation |
+
+This state is derived, not authoritative. It is trusted only when the keys snapshot's record count and data end equal the `.watermark` file. A missing, unreadable or stale snapshot, a listed reference with no batch file, or a batch file whose records exceed the committed watermark triggers one full scan from the header, which rebuilds the whole index from confirmed frames before answering. The writer records the batch files first and the keys snapshot last, and only after the watermark commit, so a stop before the watermark never makes an unconfirmed frame visible as a receipt. Sealed volumes revalidate against their native seal index and are not served from this auxiliary state.
+
+`archive` and `archive-receipt` report `frames_read`: the number of committed frames actually read from volume media to satisfy the call. On a steady-state open volume a repeat append, a regular append, and an old-batch receipt report `0`; only the first access after a cold or stale auxiliary state reports the committed history length once.
+

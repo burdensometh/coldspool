@@ -388,8 +388,7 @@ impl Spool {
                     .append(&plan.destination, &[item], fault)?
                     .0
                     .pop()
-                    .expect("wrote one record")
-            }
+                    .expect("wrote one record")            }
             [existing]
                 if existing.kind == RecordKind::Copy
                     && existing.operation == plan.operation

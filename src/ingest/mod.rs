@@ -1,6 +1,6 @@
-use crate::volume::{NewRecord, Record, RecordKind, VolumeInfo, VolumeState, WriteStats};
+use crate::volume::{NewRecord, Record, RecordKind, ScanStats, VolumeInfo, VolumeState, WriteStats};
 use crate::{Asset, Digest, Error, Fault, Id, Result, Spool, Stop, Tier, fs, wire};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,9 @@ pub struct BatchReceipt {
     pub records: Vec<Record>,
     pub writes: WriteStats,
     pub already_committed: bool,
+    /// Committed frames read from volume media to answer this call. Zero when the derived index
+    /// answered directly; a rescan only happens on a cold or stale auxiliary state.
+    pub scans: ScanStats,
 }
 
 #[derive(Clone, Debug)]
@@ -118,10 +121,12 @@ impl Spool {
         fault: Fault,
     ) -> Result<BatchReceipt> {
         let prepared = self.prepare_batch(input)?;
-        let prior = self.media().records(volume)?;
-        let committed: Vec<_> = prior
+        let preflight = self.media().preflight(volume, batch)?;
+        let mut scans = preflight.scans();
+        let committed: Vec<_> = preflight
+            .committed_batch()
             .iter()
-            .filter(|record| record.kind == RecordKind::Archive && record.operation == *batch)
+            .filter(|record| record.kind == RecordKind::Archive)
             .cloned()
             .collect();
         if !committed.is_empty() {
@@ -146,6 +151,7 @@ impl Spool {
                 records: committed,
                 writes: WriteStats::default(),
                 already_committed: true,
+                scans,
             });
         }
         if self.writer()?.as_ref() != Some(volume) {
@@ -154,15 +160,11 @@ impl Spool {
             )));
         }
         let catalog = self.catalog()?;
-        let mut highest = BTreeMap::new();
-        for record in &prior {
-            if record.kind != RecordKind::Archive {
-                return Err(Error::Corrupt(format!(
-                    "writer {volume} holds a repair copy"
-                )));
-            }
-            let version = highest.entry(&record.asset.key).or_insert(0u64);
-            *version = (*version).max(record.asset.generation);
+        let highest = preflight.highest_generations().clone();
+        if preflight.copy_records() != 0 {
+            return Err(Error::Corrupt(format!(
+                "writer {volume} holds a repair copy"
+            )));
         }
         let pending = prepared
             .into_iter()
@@ -184,13 +186,16 @@ impl Spool {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let (records, writes) = self.media().append(volume, &pending, fault)?;
+        let (records, writes, writes_scan) = self.media().append(volume, &pending, fault)?;
+        // The commit is the authority; only confirmed frames are ever counted.
+        scans.frames_read = scans.frames_read.saturating_add(writes_scan.frames_read);
         Ok(BatchReceipt {
             batch: batch.clone(),
             volume: volume.clone(),
             records,
             writes,
             already_committed: false,
+            scans,
         })
     }
 
@@ -284,15 +289,27 @@ impl Spool {
     }
 
     pub fn archive_receipt(&self, volume: &Id, batch: &Id) -> Result<Vec<Record>> {
-        let records: Vec<_> = self
-            .media()
-            .records(volume)?
-            .into_iter()
-            .filter(|item| item.kind == RecordKind::Archive && item.operation == *batch)
+        self.archive_receipt_scanned(volume, batch)
+            .map(|(records, _)| records)
+    }
+
+    /// Like [`archive_receipt`](Self::archive_receipt) but also reports committed frames read
+    /// from media while answering, so callers can check that lookups did not rescan history.
+    pub fn archive_receipt_scanned(
+        &self,
+        volume: &Id,
+        batch: &Id,
+    ) -> Result<(Vec<Record>, ScanStats)> {
+        let preflight = self.media().preflight(volume, batch)?;
+        let records: Vec<_> = preflight
+            .committed_batch()
+            .iter()
+            .filter(|item| item.kind == RecordKind::Archive)
+            .cloned()
             .collect();
         if records.is_empty() {
             return Err(Error::Missing(format!("archive batch {volume}/{batch}")));
         }
-        Ok(records)
+        Ok((records, preflight.scans()))
     }
 }

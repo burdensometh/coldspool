@@ -38,6 +38,9 @@ grep -q 'outstanding.*resume-stage' "$work/out/before-reopen.tsv"
 expect 1 catalog get tail
 
 cp -a "$root" "$work/out/native-v1"
+# The native v1 fixture predates the derived auxiliary index; drop it so the reader proves it can
+# re-establish the state it needs from confirmed media bytes alone.
+rm -rf "$work/out/native-v1/.aux"
 cp -a "$work/out/native-v1" "$work/reader"
 root="$work/reader"
 run config
