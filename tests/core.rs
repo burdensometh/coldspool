@@ -506,3 +506,275 @@ fn competing_open_is_rejected_until_lock_holder_exits() {
     drop(spool);
     assert!(Spool::open(&root.0).is_ok());
 }
+
+// --- Spanned batches ---------------------------------------------------------
+
+fn capacity_for(keys: &[(&str, usize)]) -> u64 {
+    // Exact capacity for `keys` in one batch on one volume, including seal.
+    let batch = id("batch");
+    let mut total = Layout::HEADER_BYTES;
+    for (key, size) in keys {
+        total += Layout::record_bytes(&id(key), &batch, *size as u64).unwrap();
+    }
+    total + Layout::seal_bytes(keys.len() as u64).unwrap()
+}
+
+fn sequence(spool: &Spool, names: &[&str], capacity: u64) -> Vec<Id> {
+    names
+        .iter()
+        .map(|name| {
+            let volume = id(name);
+            spool.create_volume(&volume, Some(capacity)).unwrap();
+            volume
+        })
+        .collect()
+}
+
+#[test]
+fn spanned_batch_fills_each_volume_and_reports_actual_positions() {
+    let root = Root::new();
+    let spool = root.init();
+    // Each object is 40 bytes; two fit per 512-byte volume together with the
+    // seal index, so a three-object batch spans two volumes.
+    let volumes = sequence(&spool, &["A", "B", "C"], 512);
+    let objects = [
+        input("a", &[1; 40]),
+        input("b", &[2; 40]),
+        input("c", &[3; 40]),
+    ];
+    let receipt = spool
+        .spanned_archive_batch_at(&volumes, &id("batch"), &objects, 7, normal())
+        .unwrap();
+    assert_eq!(receipt.objects.len(), 3);
+    assert_eq!(receipt.objects[0].volume, id("A"));
+    assert_eq!(receipt.objects[1].volume, id("A"));
+    assert_eq!(receipt.objects[2].volume, id("B"));
+    assert!(!receipt.already_committed);
+    // Data and seal index both fit; nothing crossed a volume boundary.
+    for (index, object) in receipt.objects.iter().enumerate() {
+        assert!(object.location.end <= 512);
+        if index > 0 && object.volume == receipt.objects[index - 1].volume {
+            assert!(object.location.offset >= receipt.objects[index - 1].location.end);
+        } else if index > 0 {
+            assert_eq!(object.location.offset, Layout::HEADER_BYTES);
+        }
+        assert_eq!(object.generation, 1);
+    }
+    // Used volumes are sealed; the unused third volume is untouched.
+    assert_eq!(
+        spool.media().info(&id("A")).unwrap().state(),
+        VolumeState::Sealed
+    );
+    assert_eq!(
+        spool.media().info(&id("B")).unwrap().state(),
+        VolumeState::Sealed
+    );
+    assert_eq!(
+        spool.media().info(&id("C")).unwrap().state(),
+        VolumeState::Open
+    );
+    // Sealing published every object to the catalog.
+    let catalog = spool.catalog().unwrap();
+    for key in ["a", "b", "c"] {
+        let entry = catalog.latest(&id(key)).unwrap();
+        assert_eq!(
+            entry.preferred().location.volume,
+            receipt.objects[key_index(key)].volume
+        );
+    }
+    // Every receipt object reads back from its recorded position.
+    assert_eq!(spool.verify_spanned_receipt(&id("batch")).unwrap(), 3);
+}
+
+fn key_index(key: &str) -> usize {
+    match key {
+        "a" => 0,
+        "b" => 1,
+        _ => 2,
+    }
+}
+
+#[test]
+fn spanned_resume_keeps_confirmed_prefix_and_rejects_changed_input() {
+    let root = Root::new();
+    let spool = root.init();
+    let volumes = sequence(&spool, &["A", "B", "C"], 512);
+    let objects = [
+        input("a", &[1; 40]),
+        input("b", &[2; 40]),
+        input("c", &[3; 40]),
+    ];
+    assert!(matches!(
+        spool.spanned_archive_batch_at(
+            &volumes,
+            &id("batch"),
+            &objects,
+            7,
+            fault(Stop::AppendWatermark)
+        ),
+        Err(Error::Interrupted(Stop::AppendWatermark))
+    ));
+    let prefix = spool.media().records(&volumes[0]).unwrap();
+    assert_eq!(prefix.len(), 1);
+    let prefix_record = prefix[0].clone();
+    drop(spool);
+
+    let spool = root.reopen();
+    // A changed object is refused before any further bytes are written.
+    let mut changed = objects.clone();
+    changed[1] = input("b", &[9; 40]);
+    assert!(matches!(
+        spool.spanned_archive_batch_at(&volumes, &id("batch"), &changed, 7, normal()),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        spool.media().records(&volumes[0]).unwrap(),
+        [prefix_record.clone()]
+    );
+    // Re-submitting the same batch resumes and keeps the confirmed position.
+    let receipt = spool
+        .spanned_archive_batch_at(&volumes, &id("batch"), &objects, 7, normal())
+        .unwrap();
+    assert_eq!(receipt.objects[0].location, prefix_record.location);
+    assert_eq!(
+        receipt.objects[0].generation,
+        prefix_record.asset.generation
+    );
+    assert_eq!(
+        spool.media().records(&volumes[0]).unwrap()[0],
+        prefix_record
+    );
+    // Repeating the completed batch returns the stored receipt verbatim.
+    let again = spool
+        .spanned_archive_batch_at(&volumes, &id("batch"), &objects, 7, normal())
+        .unwrap();
+    assert!(again.already_committed);
+    assert_eq!(again.objects, receipt.objects);
+    // Re-submitting different inputs after completion is rejected.
+    assert!(matches!(
+        spool.spanned_archive_batch_at(&volumes, &id("batch"), &changed, 7, normal()),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn spanned_batch_rejects_a_sequence_that_does_not_fit() {
+    let root = Root::new();
+    let spool = root.init();
+    let volumes = sequence(&spool, &["A"], 512);
+    let objects = [input("big", &[1; 400])];
+    // 400 payload bytes on one 512-byte volume cannot also hold header+seal.
+    assert!(matches!(
+        spool.spanned_archive_batch_at(&volumes, &id("batch"), &objects, 7, normal()),
+        Err(Error::Capacity { .. })
+    ));
+    assert_eq!(spool.media().info(&id("A")).unwrap().watermark.records, 0);
+}
+
+#[test]
+fn spanned_batch_seals_a_partial_prefix_volume_before_advancing() {
+    let root = Root::new();
+    let spool = root.init();
+    let volumes = sequence(&spool, &["A", "B"], 512);
+    let objects = [
+        input("a", &[1; 40]),
+        input("b", &[2; 40]),
+        input("c", &[3; 40]),
+    ];
+    // Catalog publication of a full volume is interrupted after the seal; the
+    // resume path must republish it and then continue onto the next volume.
+    assert!(matches!(
+        spool.spanned_archive_batch_at(
+            &volumes,
+            &id("batch"),
+            &objects,
+            7,
+            fault(Stop::CatalogPublish)
+        ),
+        Err(Error::Interrupted(Stop::CatalogPublish))
+    ));
+    let receipt = spool
+        .spanned_archive_batch_at(&volumes, &id("batch"), &objects, 7, normal())
+        .unwrap();
+    assert_eq!(receipt.objects[2].volume, id("B"));
+    assert_eq!(
+        spool.media().info(&id("A")).unwrap().state(),
+        VolumeState::Sealed
+    );
+    assert_eq!(
+        spool.media().info(&id("B")).unwrap().state(),
+        VolumeState::Sealed
+    );
+    assert_eq!(spool.catalog().unwrap().entries().count(), 3);
+}
+
+#[test]
+fn spanned_batch_packs_exactly_when_the_seal_index_fits_and_spills_one_byte_over() {
+    let root = Root::new();
+    let spool = root.init();
+    // Two 40-byte objects exactly fill one volume once the index for two
+    // records is reserved. A third object must spill to the next volume.
+    let two = capacity_for(&[("a", 120), ("b", 120)]);
+    let two_volumes = sequence(&spool, &["E1", "E2"], two);
+    let batch = id("exact");
+    let objects = [input("a", &[1; 120]), input("b", &[2; 120])];
+    let receipt = spool
+        .spanned_archive_batch_at(&two_volumes, &batch, &objects, 5, normal())
+        .unwrap();
+    assert_eq!(receipt.objects[1].volume, id("E1"));
+    let used = spool.media().info(&id("E1")).unwrap();
+    assert_eq!(used.state(), VolumeState::Sealed);
+    assert_eq!(used.physical_end, two);
+    // The second volume exactly fits the same batch and stays unused for two.
+    assert_eq!(
+        spool.media().info(&id("E2")).unwrap().state(),
+        VolumeState::Open
+    );
+
+    // One byte less than a full two-object volume forces the second object out.
+    let tight = two - 1;
+    let root = Root::new();
+    let spool = root.init();
+    let names = ["T1", "T2"];
+    let volumes = sequence(&spool, &names, tight);
+    let receipt = spool
+        .spanned_archive_batch_at(&volumes, &batch, &objects, 5, normal())
+        .unwrap();
+    assert_eq!(receipt.objects[0].volume, id("T1"));
+    assert_eq!(receipt.objects[1].volume, id("T2"));
+    // Distinct keys mean both objects commit even though each volume holds one.
+    assert_eq!(receipt.objects[0].generation, 1);
+    assert_eq!(receipt.objects[1].generation, 1);
+}
+
+#[test]
+fn spanned_resume_publishes_a_sealed_but_unpublished_final_volume() {
+    let root = Root::new();
+    let spool = root.init();
+    let volumes = sequence(&spool, &["A", "B"], 512);
+    let objects = [input("a", &[1; 40]), input("b", &[2; 40])];
+    let batch = id("final");
+    // The media seal completes but the watermark update (and thus publication)
+    // is interrupted, leaving the last used volume sealed but unseen.
+    assert!(matches!(
+        spool.spanned_archive_batch_at(&volumes, &batch, &objects, 9, fault(Stop::SealWatermark)),
+        Err(Error::Interrupted(Stop::SealWatermark))
+    ));
+    // Media is sealed, yet nothing is in the catalog.
+    assert_eq!(
+        spool.media().info(&id("A")).unwrap().state(),
+        VolumeState::Sealed
+    );
+    assert_eq!(spool.catalog().unwrap().entries().count(), 0);
+    // Resuming must publish the sealed records before writing the receipt.
+    let receipt = spool
+        .spanned_archive_batch_at(&volumes, &batch, &objects, 9, normal())
+        .unwrap();
+    assert_eq!(spool.catalog().unwrap().entries().count(), 2);
+    assert_eq!(
+        spool.catalog().unwrap().latest(&id("a")).unwrap().asset,
+        Asset::new(id("a"), 1).unwrap()
+    );
+    assert_eq!(receipt.objects.len(), 2);
+    assert_eq!(spool.verify_spanned_receipt(&batch).unwrap(), 2);
+}

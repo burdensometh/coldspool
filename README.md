@@ -12,6 +12,7 @@ cargo test --offline --locked --all-targets
 target/release/coldspool --help
 bash scripts/demo.sh "$PWD/target/release/coldspool" /tmp/coldspool-demo
 bash scripts/v1-roundtrip.sh "$PWD/target/release/coldspool" /tmp/coldspool-v1
+bash scripts/span.sh "$PWD/target/release/coldspool" /tmp/coldspool-span
 bash scripts/benchmark.sh "$PWD/target/release/coldspool" /tmp/coldspool-bench
 ```
 
@@ -30,6 +31,23 @@ coldspool --root /tmp/archive retrieve audit req-1
 ```
 
 Delivery is at `/tmp/archive/delivered/out-1.bin`. A later generation leaves existing request tickets pinned. By default a new request uses the object's latest sealed generation and its archive tier. Priority is rush, standard, then bulk. Within a tier, volumes are grouped by the earliest queued member and each volume's reads are sorted by media offset. Each batch starts a fresh drive session. Trace events show each data seek and successful physical read, including reads whose payload checksum then failed. Index bytes read when mounting are reported separately. Retention dates are advisory and use the archive timestamp with v1 tier durations of 30, 90 and 365 days, respectively.
+
+### Batches that span a volume sequence
+
+`archive VOLUME BATCH` writes one batch onto a single volume. When the batch does not fit, use `batch span` to hand it a pre-declared, ordered volume sequence:
+
+```sh
+coldspool --root /tmp/archive volume create CART-1
+coldspool --root /tmp/archive volume create CART-2
+coldspool --root /tmp/archive batch span batch-2 --volumes CART-1,CART-2,CART-3 \
+    a=./a.bin b=./b.bin c=./c.bin
+coldspool --root /tmp/archive batch receipt batch-2
+coldspool --root /tmp/archive batch verify batch-2
+```
+
+Objects are archived in the given order. Each object lands whole on one volume; data and the sealed index are both counted against capacity. When the next object no longer fits on the current volume with its seal reserve, that volume is sealed, its catalog records are published, and the batch continues in input order on the next volume in the sequence. Volumes after the last-used one stay untouched. `batch receipt` prints, for each object, the actual volume, generation and extent (`batch-object` rows); the whole batch is visible in `catalog` only after its volumes seal.
+
+The first `batch span` writes a durable plan (`ingest/span-BATCH.plan.v1`) recording the ordered volumes and each object's key, tier, length and digest. Repeating the same `batch span` after an interruption resumes from the first object not yet committed: the confirmed prefix keeps its volume and extent, and the batch continues on the remaining volumes. Submitting the same batch with any changed volume sequence, key, tier or content is rejected. Once every object is committed and every used volume sealed, the plan is replaced by a receipt (`ingest/span-BATCH.receipt.v1`); replaying the completed batch returns that receipt.
 
 ## Recovery and bounded effects
 

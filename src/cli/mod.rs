@@ -21,6 +21,9 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   volume roll CURRENT NEXT [--capacity BYTES]
   archive VOLUME BATCH [--tier rush|standard|bulk] [--at EPOCH] KEY=FILE ...
   archive-receipt VOLUME BATCH
+  batch span BATCH [--tier rush|standard|bulk] [--at EPOCH] --volumes V1,V2,... KEY=FILE ...
+  batch receipt BATCH
+  batch verify BATCH
   catalog list
   catalog get KEY
   catalog history KEY
@@ -79,8 +82,8 @@ pub(crate) fn run() -> Result<i32> {
             return Ok(0);
         }
         "init" => return init(&root, args),
-        "config" | "volume" | "archive" | "archive-receipt" | "catalog" | "retrieve" | "repair" => {
-        }
+        "config" | "volume" | "archive" | "archive-receipt" | "batch" | "catalog" | "retrieve"
+        | "repair" => {}
         _ => {
             return Err(Error::Invalid(format!(
                 "unknown command {command:?}; see coldspool --help"
@@ -102,6 +105,7 @@ pub(crate) fn run() -> Result<i32> {
         }
         "volume" => volume(&spool, args, fault)?,
         "archive" => archive(&spool, args, fault)?,
+        "batch" => batch(&spool, args, fault)?,
         "archive-receipt" => {
             let (volume, batch) = archive_ids(&mut args)?;
             args.finish()?;
@@ -187,6 +191,88 @@ fn archive(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
     let tier: Tier = args.option("--tier")?.unwrap_or_default();
     let epoch = args.option("--at")?;
     let (volume, batch) = archive_ids(&mut args)?;
+    let inputs = read_inputs(spool, args, tier)?;
+    let receipt = if let Some(epoch) = epoch {
+        spool.archive_batch_at(&volume, &batch, &inputs, epoch, fault)?
+    } else {
+        spool.archive_batch(&volume, &batch, &inputs, fault)?
+    };
+    println!(
+        "archive\t{}\t{}\talready_committed={}\trecords={}\tmedia_syncs={}\tmetadata_updates={}\tbytes_written={}",
+        receipt.volume,
+        receipt.batch,
+        receipt.already_committed,
+        receipt.records.len(),
+        receipt.writes.media_syncs,
+        receipt.writes.metadata_updates,
+        receipt.writes.bytes_written,
+    );
+    for record in &receipt.records {
+        output::record(record);
+    }
+    Ok(())
+}
+
+fn batch(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
+    let action = args.required("batch action")?;
+    match action.as_str() {
+        "span" => {
+            let tier: Tier = args.option("--tier")?.unwrap_or_default();
+            let epoch = args.option("--at")?;
+            let volumes = args
+                .option::<String>("--volumes")?
+                .ok_or_else(|| Error::Invalid("batch span requires --volumes".into()))?;
+            let volumes = volumes
+                .split(',')
+                .filter(|item| !item.is_empty())
+                .map(|item| item.parse::<Id>())
+                .collect::<Result<Vec<_>>>()?;
+            let id: Id = args.parse("archive batch id")?;
+            let inputs = read_inputs(spool, args, tier)?;
+            let receipt = if let Some(epoch) = epoch {
+                spool.spanned_archive_batch_at(&volumes, &id, &inputs, epoch, fault)?
+            } else {
+                spool.spanned_archive_batch(&volumes, &id, &inputs, fault)?
+            };
+            println!(
+                "batch\t{}\talready_committed={}\tobjects={}\tvolumes={}\tmedia_syncs={}\tmetadata_updates={}\tbytes_written={}",
+                receipt.batch,
+                receipt.already_committed,
+                receipt.objects.len(),
+                receipt.used_volumes().len(),
+                receipt.writes.media_syncs,
+                receipt.writes.metadata_updates,
+                receipt.writes.bytes_written,
+            );
+            for object in &receipt.objects {
+                output::batch_object(&receipt.batch, object);
+            }
+        }
+        "receipt" | "verify" => {
+            let id = args.parse("archive batch id")?;
+            args.finish()?;
+            let receipt = spool
+                .spanned_receipt(&id)?
+                .ok_or_else(|| Error::Missing(format!("spanned batch receipt {id}")))?;
+            for object in &receipt.objects {
+                output::batch_object(&receipt.batch, object);
+            }
+            if action == "verify" {
+                let objects = spool.verify_spanned_receipt(&id)?;
+                println!(
+                    "verified\t{}\tobjects={}\tvolumes={}",
+                    id,
+                    objects,
+                    receipt.used_volumes().len(),
+                );
+            }
+        }
+        _ => return Err(Error::Invalid(format!("unknown batch action {action:?}"))),
+    }
+    Ok(())
+}
+
+fn read_inputs(spool: &Spool, args: Arguments, tier: Tier) -> Result<Vec<Input>> {
     let mut inputs = Vec::new();
     let mut remaining = spool.config().max_batch_bytes;
     for member in args.into_items() {
@@ -220,25 +306,7 @@ fn archive(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<()> {
             .ok_or_else(|| Error::Invalid("archive batch exceeds configured input limit".into()))?;
         inputs.push(input);
     }
-    let receipt = if let Some(epoch) = epoch {
-        spool.archive_batch_at(&volume, &batch, &inputs, epoch, fault)?
-    } else {
-        spool.archive_batch(&volume, &batch, &inputs, fault)?
-    };
-    println!(
-        "archive\t{}\t{}\talready_committed={}\trecords={}\tmedia_syncs={}\tmetadata_updates={}\tbytes_written={}",
-        receipt.volume,
-        receipt.batch,
-        receipt.already_committed,
-        receipt.records.len(),
-        receipt.writes.media_syncs,
-        receipt.writes.metadata_updates,
-        receipt.writes.bytes_written,
-    );
-    for record in &receipt.records {
-        output::record(record);
-    }
-    Ok(())
+    Ok(inputs)
 }
 
 fn catalog(spool: &Spool, mut args: Arguments) -> Result<()> {

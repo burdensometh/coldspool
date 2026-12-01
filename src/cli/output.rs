@@ -1,7 +1,7 @@
 use coldspool::{
     Result, Spool,
     catalog::Entry,
-    ingest::SealReceipt,
+    ingest::{BatchObject, SealReceipt},
     repair::{Inspection, Receipt, RetirePlan},
     retrieve::{Request, State},
     staging::Delivered,
@@ -51,6 +51,20 @@ pub(super) fn record(record: &Record) {
         record.digest,
         record.operation,
         record.archived_at,
+    );
+}
+
+pub(super) fn batch_object(batch: &coldspool::Id, object: &BatchObject) {
+    println!(
+        "batch-object\t{}\t{}\tgen={}\t{}\t{}\t{}\t{}\t{}",
+        batch,
+        object.key,
+        object.generation,
+        object.tier,
+        object.volume,
+        object.location.offset,
+        object.location.end,
+        object.digest,
     );
 }
 
