@@ -22,7 +22,7 @@ pub struct Delivered {
     pub ticket: ReadTicket,
 }
 
-pub(super) fn load_stage(path: &Path) -> Result<Option<Staged>> {
+pub(crate) fn load_stage(path: &Path) -> Result<Option<Staged>> {
     read_optional(path, STAGE)?
         .map(|row| {
             let (request, ticket) = row
@@ -36,7 +36,7 @@ pub(super) fn load_stage(path: &Path) -> Result<Option<Staged>> {
         .transpose()
 }
 
-pub(super) fn save_stage(path: &Path, receipt: &Staged) -> Result<()> {
+pub(crate) fn save_stage(path: &Path, receipt: &Staged) -> Result<()> {
     wire::store(
         path,
         STAGE,
@@ -44,19 +44,19 @@ pub(super) fn save_stage(path: &Path, receipt: &Staged) -> Result<()> {
     )
 }
 
-pub(super) fn load_delivery(path: &Path) -> Result<Option<Delivered>> {
+pub(crate) fn load_delivery(path: &Path) -> Result<Option<Delivered>> {
     decode_delivery(path, DELIVERY)
 }
 
-pub(super) fn load_intent(path: &Path) -> Result<Option<Delivered>> {
+pub(crate) fn load_intent(path: &Path) -> Result<Option<Delivered>> {
     decode_delivery(path, INTENT)
 }
 
-pub(super) fn save_delivery(path: &Path, receipt: &Delivered) -> Result<()> {
+pub(crate) fn save_delivery(path: &Path, receipt: &Delivered) -> Result<()> {
     encode_delivery(path, DELIVERY, receipt)
 }
 
-pub(super) fn save_intent(path: &Path, receipt: &Delivered) -> Result<()> {
+pub(crate) fn save_intent(path: &Path, receipt: &Delivered) -> Result<()> {
     encode_delivery(path, INTENT, receipt)
 }
 

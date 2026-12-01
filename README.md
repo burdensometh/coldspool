@@ -12,6 +12,7 @@ cargo test --offline --locked --all-targets
 target/release/coldspool --help
 bash scripts/demo.sh "$PWD/target/release/coldspool" /tmp/coldspool-demo
 bash scripts/v1-roundtrip.sh "$PWD/target/release/coldspool" /tmp/coldspool-v1
+bash scripts/delivery-migration.sh "$PWD/target/release/coldspool" /tmp/coldspool-migration
 bash scripts/benchmark.sh "$PWD/target/release/coldspool" /tmp/coldspool-bench
 ```
 
@@ -30,6 +31,17 @@ coldspool --root /tmp/archive retrieve audit req-1
 ```
 
 Delivery is at `/tmp/archive/delivered/out-1.bin`. A later generation leaves existing request tickets pinned. By default a new request uses the object's latest sealed generation and its archive tier. Priority is rush, standard, then bulk. Within a tier, volumes are grouped by the earliest queued member and each volume's reads are sorted by media offset. Each batch starts a fresh drive session. Trace events show each data seek and successful physical read, including reads whose payload checksum then failed. Index bytes read when mounting are reported separately. Retention dates are advisory and use the archive timestamp with v1 tier durations of 30, 90 and 365 days, respectively.
+
+## Delivery records and v1 receipt migration
+
+Per-request v1 delivery receipts under `receipts/` stay the durable proof of each publication. A new append-only log at `deliveries/journal.v2` gives every delivery a stable, dense one-based position that supports incremental replay. Each row carries the original request, destination, pinned object generation, media location (volume and extent), length and digest, and is individually checksummed.
+
+- `delivery import` migrates every confirmed v1 receipt exactly once. Receipts are ordered by their durable retrieve queue sequence and assigned stable positions; the `deliveries/import.v2` boundary records what is already placed, so an interrupted migration resumes from the confirmed boundary without renumbering. Structurally unreadable receipts are reported and retried rather than marked done.
+- New deliveries enter the same log automatically. Pending legacy receipts are drained first so historical deliveries keep the lower positions; the current delivery is always recorded as a native row. Re-delivering an existing request returns its record and rewrites neither the output file nor the journal.
+- `delivery log [--after POSITION]` is the read-only incremental replay. A consumer saves the last position it saw and rereads only newer records; this never writes a delivered file or triggers a delivery. `delivery status` reports the next position and migration progress.
+- `delivery reconcile` performs offline verification of every confirmed delivery against the sealed catalog (generation and media placement) and the final delivered bytes (digest and length), and writes the findings to `deliveries/reconcile.v2`. It exits non-zero when any credential disagrees with the catalog or the finished artifact. A torn final journal row from a crashed append is truncated back to the validated prefix on the next open.
+
+See the [v1 and v2 formats](FORMAT.md) for the exact journal, import boundary and reconciliation layouts.
 
 ## Recovery and bounded effects
 

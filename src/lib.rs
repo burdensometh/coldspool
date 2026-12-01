@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod delivery;
 pub mod ingest;
 pub mod repair;
 pub mod retrieve;

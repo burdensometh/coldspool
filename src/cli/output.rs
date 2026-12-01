@@ -1,6 +1,7 @@
 use coldspool::{
     Result, Spool,
     catalog::Entry,
+    delivery::{DeliveryRecord, Origin},
     ingest::SealReceipt,
     repair::{Inspection, Receipt, RetirePlan},
     retrieve::{Request, State},
@@ -122,6 +123,25 @@ pub(super) fn delivered(spool: &Spool, receipt: &Delivered) {
         receipt.ticket.digest,
         spool.delivery_path(&receipt.destination).display(),
     );
+}
+
+pub(super) fn delivery_record(record: &DeliveryRecord, spool: &Spool) {
+    let origin = match record.origin {
+        Origin::Legacy => "legacy",
+        Origin::Native => "native",
+    };
+    println!(
+        "delivery-record\tposition={}\torigin={}\t{}\t{}\t{}\t{}\t{}\t{}",
+        record.position,
+        origin,
+        record.request,
+        record.destination,
+        record.ticket.asset,
+        record.ticket.location,
+        record.ticket.length,
+        record.ticket.digest,
+    );
+    let _ = spool;
 }
 
 pub(super) fn repair_receipt(item: &Receipt) {

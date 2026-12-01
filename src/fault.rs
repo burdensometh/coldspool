@@ -13,12 +13,15 @@ pub enum Stop {
     DeliveryTemp,
     DeliveryRename,
     DeliveryReceipt,
+    DeliveryJournal,
+    ImportRow,
+    ImportState,
     RepairDestination,
     RepairPublish,
 }
 
 impl Stop {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::AppendBody,
         Self::AppendWatermark,
         Self::SealFooter,
@@ -29,6 +32,9 @@ impl Stop {
         Self::DeliveryTemp,
         Self::DeliveryRename,
         Self::DeliveryReceipt,
+        Self::DeliveryJournal,
+        Self::ImportRow,
+        Self::ImportState,
         Self::RepairDestination,
         Self::RepairPublish,
     ];
@@ -45,6 +51,9 @@ impl Stop {
             Self::DeliveryTemp => "delivery-temp",
             Self::DeliveryRename => "delivery-rename",
             Self::DeliveryReceipt => "delivery-receipt",
+            Self::DeliveryJournal => "delivery-journal",
+            Self::ImportRow => "import-row",
+            Self::ImportState => "import-state",
             Self::RepairDestination => "repair-destination",
             Self::RepairPublish => "repair-publish",
         }

@@ -1,4 +1,4 @@
-mod receipts;
+pub(crate) mod receipts;
 
 use crate::{Digest, Error, Fault, Id, Result, Spool, Stop, fs, volume::ReadTicket};
 pub use receipts::{Delivered, Staged};
@@ -181,6 +181,7 @@ impl Spool {
             require_expected(&receipt, &expected, "delivery receipt", request)?;
             self.check_destination(&files, &receipt)?;
             fs::remove_if_exists(&files.delivery_intent)?;
+            self.record_delivery(&receipt, fault)?;
             return Ok(receipt);
         }
         let intent = receipts::load_intent(&files.delivery_intent)?;
@@ -209,6 +210,7 @@ impl Spool {
         receipts::save_delivery(&files.delivery_receipt, &expected)?;
         fault.check(Stop::DeliveryReceipt)?;
         fs::remove_if_exists(&files.delivery_intent)?;
+        self.record_delivery(&expected, fault)?;
         Ok(expected)
     }
 

@@ -36,6 +36,10 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   retrieve retry REQUEST
   retrieve cancel REQUEST
   retrieve reclaim REQUEST
+  delivery import
+  delivery log [--after POSITION]
+  delivery status
+  delivery reconcile
   repair inventory
   repair audit
   repair verify VOLUME [--trace]
@@ -79,8 +83,8 @@ pub(crate) fn run() -> Result<i32> {
             return Ok(0);
         }
         "init" => return init(&root, args),
-        "config" | "volume" | "archive" | "archive-receipt" | "catalog" | "retrieve" | "repair" => {
-        }
+        "config" | "volume" | "archive" | "archive-receipt" | "catalog" | "retrieve"
+        | "delivery" | "repair" => {}
         _ => {
             return Err(Error::Invalid(format!(
                 "unknown command {command:?}; see coldspool --help"
@@ -111,6 +115,7 @@ pub(crate) fn run() -> Result<i32> {
         }
         "catalog" => catalog(&spool, args)?,
         "retrieve" => return retrieve(&spool, args, fault),
+        "delivery" => return delivery(&spool, args, fault),
         "repair" => return repair(&spool, args, fault),
         _ => unreachable!("validated top-level command"),
     }
@@ -349,6 +354,74 @@ fn retrieve(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
         _ => {
             return Err(Error::Invalid(format!(
                 "unknown retrieve action {action:?}"
+            )));
+        }
+    }
+    Ok(0)
+}
+
+fn delivery(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
+    let action = args.required("delivery action")?;
+    match action.as_str() {
+        "import" => {
+            args.finish()?;
+            let report = spool.import_legacy_deliveries(fault)?;
+            println!(
+                "delivery-import\timported={}\talready={}\tunreadable={}\tremaining={}\tcomplete={}",
+                report.imported,
+                report.already,
+                report.unreadable.len(),
+                report.remaining,
+                report.complete,
+            );
+            for request in &report.unreadable {
+                println!("unreadable\t{request}");
+            }
+            if !report.unreadable.is_empty() {
+                return Ok(1);
+            }
+        }
+        "log" => {
+            let after = args.option("--after")?.unwrap_or(0);
+            args.finish()?;
+            for record in spool.replay_deliveries(after)? {
+                output::delivery_record(&record, spool);
+            }
+        }
+        "status" => {
+            args.finish()?;
+            let status = spool.delivery_status()?;
+            println!(
+                "delivery-status\tnext_position={}\trecords={}\tlegacy_imported={}\timport_complete={}\tlegacy_pending={}",
+                status.next_position,
+                status.records,
+                status.legacy_imported,
+                status.import_complete,
+                status.legacy_pending,
+            );
+        }
+        "reconcile" => {
+            args.finish()?;
+            let report = spool.reconcile_deliveries()?;
+            println!(
+                "delivery-reconcile\tlegacy_receipts={}\tjournal_records={}\tinconsistent={}",
+                report.legacy_receipts,
+                report.journal_records,
+                report.inconsistent(),
+            );
+            for finding in &report.findings {
+                println!(
+                    "delivery-finding\t{}\t{}\t{}",
+                    finding.kind, finding.subject, finding.detail
+                );
+            }
+            if report.inconsistent() != 0 {
+                return Ok(1);
+            }
+        }
+        _ => {
+            return Err(Error::Invalid(format!(
+                "unknown delivery action {action:?}"
             )));
         }
     }
