@@ -8,7 +8,7 @@ use crate::{Asset, Error, Fault, Id, Result, Spool, Stop, fs};
 use std::collections::BTreeSet;
 
 pub use audit::{Audit, Finding, FindingKind, Severity};
-pub use journal::Receipt;
+pub use journal::{Receipt, TrimReceipt};
 
 #[derive(Debug)]
 pub struct Inspection {
@@ -33,6 +33,7 @@ pub struct Inventory {
     pub issues: Vec<String>,
     pub pending_requests: Vec<Id>,
     pub pending_repairs: Vec<Id>,
+    pub pending_trims: Vec<Id>,
 }
 
 #[derive(Debug)]
@@ -51,6 +52,9 @@ impl RetirePlan {
 }
 
 impl Spool {
+    /// Report the confirmed watermark, the complete and digest-verified frames past it that are
+    /// awaiting disposal, and the first position that cannot be confirmed. Bytes past the
+    /// watermark are never reported as archived.
     pub fn inspect_volume(&self, volume: &Id) -> Result<Inspection> {
         let catalog = self.catalog()?;
         self.inspect_with_catalog(volume, &catalog)
@@ -87,6 +91,7 @@ impl Spool {
             issues: Vec::new(),
             pending_requests: Vec::new(),
             pending_repairs: Vec::new(),
+            pending_trims: Vec::new(),
         };
         for id in media.volume_ids()? {
             match self.inspect_with_catalog(&id, &catalog) {
@@ -102,11 +107,134 @@ impl Spool {
         for plan in self.unfinished_repairs()? {
             report.pending_repairs.push(plan.operation);
         }
+        for operation in self.unfinished_trims()? {
+            report.pending_trims.push(operation);
+        }
         Ok(report)
     }
 
-    pub fn trim_volume(&self, id: &Id) -> Result<u64> {
-        self.media().trim_uncommitted(id)
+    fn unfinished_trims(&self) -> Result<Vec<Id>> {
+        let trim_dir = self.path().join("repair").join("trim");
+        if !fs::exists(&trim_dir)? {
+            return Ok(Vec::new());
+        }
+        let names = std::fs::read_dir(&trim_dir)
+            .map_err(|error| Error::io("list trim plans", &trim_dir, error))?;
+        let mut result = Vec::new();
+        for candidate in names {
+            let candidate =
+                candidate.map_err(|error| Error::io("read trim plan entry", &trim_dir, error))?;
+            let name = candidate.file_name();
+            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".plan.v1")) else {
+                continue;
+            };
+            let operation: Id = crate::wire::parsed(id, "trim plan file")?;
+            let plan = journal::load_trim_plan(&candidate.path())?
+                .ok_or_else(|| Error::Corrupt(format!("trim plan {operation} vanished")))?;
+            if plan.operation != operation {
+                return Err(Error::Corrupt(format!(
+                    "trim plan identity differs for {operation}"
+                )));
+            }
+            if journal::load_trim_receipt(&self.trim_receipt_path(&operation))?.is_none() {
+                result.push(operation);
+            }
+        }
+        result.sort();
+        Ok(result)
+    }
+
+    pub fn trim_volume(&self, operation: &Id, id: &Id, fault: Fault) -> Result<TrimReceipt> {
+        if self.media().info(id)?.state() != VolumeState::Open {
+            return Err(Error::Conflict(format!(
+                "sealed volume {id} cannot be trimmed"
+            )));
+        }
+        let trim_dir = self.path().join("repair").join("trim");
+        fs::dir(&trim_dir)?;
+        let plan_path = self.trim_plan_path(operation);
+        let receipt_path = self.trim_receipt_path(operation);
+        if let Some(receipt) = journal::load_trim_receipt(&receipt_path)? {
+            if receipt.operation != *operation {
+                return Err(Error::Corrupt(format!(
+                    "trim receipt identity differs for {operation}"
+                )));
+            }
+            if receipt.volume != *id {
+                return Err(Error::Conflict(format!(
+                    "trim {operation} was recorded against volume {}",
+                    receipt.volume
+                )));
+            }
+            // A retried cleanup finds the receipt of its first run. If uncommitted bytes have
+            // reappeared the identifier is being reused for a different tail.
+            if self.media().info(id)?.extra_bytes() != 0 {
+                return Err(Error::Conflict(format!(
+                    "trim {operation} already completed and {id} has new uncommitted bytes"
+                )));
+            }
+            fs::remove_if_exists(&plan_path)?;
+            return Ok(receipt);
+        }
+        let plan = match journal::load_trim_plan(&plan_path)? {
+            Some(plan) => {
+                if plan.operation != *operation {
+                    return Err(Error::Corrupt(format!(
+                        "trim plan identity differs for {operation}"
+                    )));
+                }
+                if plan.volume != *id {
+                    return Err(Error::Conflict(format!(
+                        "trim {operation} is reserved for volume {}",
+                        plan.volume
+                    )));
+                }
+                plan
+            }
+            None => {
+                let (offset, bytes, digest) = self.media().uncommitted_image(id)?;
+                let plan = journal::TrimPlan {
+                    operation: operation.clone(),
+                    volume: id.clone(),
+                    offset,
+                    bytes,
+                    digest,
+                };
+                journal::save_trim_plan(&plan_path, &plan)?;
+                plan
+            }
+        };
+        let receipt = plan.receipt();
+        let already_removed =
+            self.media()
+                .confirm_uncommitted(id, plan.offset, plan.bytes, plan.digest)?;
+        if !already_removed {
+            self.media().truncate_uncommitted(id, plan.offset)?;
+        }
+        fault.check(Stop::TrimTruncate)?;
+        journal::save_trim_receipt(&receipt_path, &receipt)?;
+        fs::remove_if_exists(&plan_path)?;
+        Ok(receipt)
+    }
+
+    /// Re-read an existing trim receipt without repeating the cleanup.
+    pub fn trim_receipt(&self, operation: &Id) -> Result<TrimReceipt> {
+        journal::load_trim_receipt(&self.trim_receipt_path(operation))?
+            .ok_or_else(|| Error::Missing(format!("trim receipt {operation}")))
+    }
+
+    fn trim_plan_path(&self, operation: &Id) -> std::path::PathBuf {
+        self.path()
+            .join("repair")
+            .join("trim")
+            .join(format!("{operation}.plan.v1"))
+    }
+
+    fn trim_receipt_path(&self, operation: &Id) -> std::path::PathBuf {
+        self.path()
+            .join("repair")
+            .join("trim")
+            .join(format!("{operation}.receipt.v1"))
     }
 
     pub fn verify_volume(&self, id: &Id) -> Result<Verification> {

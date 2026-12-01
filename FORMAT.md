@@ -15,7 +15,7 @@ An archive root contains `volumes/ID.csp` and its independent `volumes/ID.waterm
 | Index entry | Frame start u64, frame end u64 exclusive, SHA-256 of frame header including key and operation |
 | Trailer | `CSPEND01` and index byte size u64 excluding the trailer |
 
-Kinds are 0 for original archive and 1 for rearchive copy. Tiers are 0 for rush, 1 for standard, and 2 for bulk. Count and seal bounds are recorded independently per volume. The writer reserves the full index and trailer cost before appending a batch. Open-volume bytes after the committed data end have no committed meaning. Readers mount only sealed volumes and validate requested coordinates against the sealed index and full record identity.
+Kinds are 0 for original archive and 1 for rearchive copy. Tiers are 0 for rush, 1 for standard, and 2 for bulk. Count and seal bounds are recorded independently per volume. The writer reserves the full index and trailer cost before appending a batch. Open-volume bytes after the committed data end have no committed meaning. Readers mount only sealed volumes and validate requested coordinates against the sealed index and full record identity. Tail inspection parses frames past the committed end and confirms each one only when its payload digest matches the digest in the frame header; the first frame that is structurally incomplete or fails its digest marks the start of the unconfirmed region, which a trim removes in one step.
 
 ## Text state
 
@@ -33,5 +33,7 @@ A snapshot has an exact `COLD-SPOOL-…-V1` header line, tab-delimited rows with
 | `receipts/REQUEST.intent.v1` and `receipts/REQUEST.delivery.v1` | Request ID, destination ID and ticket |
 | `repair/OP.plan.v1` | Operation ID, tier, destination volume and archive epoch on the first row, followed by a source ticket |
 | `repair/OP.receipt.v1` | Operation ID and tier on the first row, followed by source and destination ticket rows |
+| `repair/trim/OP.plan.v1` | Trim operation ID, volume, truncation offset, removed byte count and digest of the bytes to remove |
+| `repair/trim/OP.receipt.v1` | Trim operation ID, volume, truncation offset, removed byte count and digest of the bytes removed |
 
 Extent fields are start and exclusive end. A ticket comprises key, generation, volume, extent, length and digest. Text state uses lowercase tier names. Missing empty catalog and queue snapshots represent an archive with no such entries yet. In `scripts/v1-roundtrip.sh`, the native writer creates a sealed volume, rolls the active writer, stops with an uncommitted tail on the next volume, and leaves unfinished retrievals. The script copies that state and reopens the copy using fresh native processes.

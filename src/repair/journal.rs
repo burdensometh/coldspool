@@ -1,5 +1,5 @@
 use crate::{
-    Asset, Error, Id, Result, Tier,
+    Asset, Digest, Error, Id, Result, Tier,
     volume::{Location, ReadTicket},
     wire,
 };
@@ -7,6 +7,8 @@ use std::{fmt::Write, path::Path};
 
 const PLAN: &str = "COLD-SPOOL-REPAIR-PLAN-V1";
 const RECEIPT: &str = "COLD-SPOOL-REPAIR-RECEIPT-V1";
+const TRIM_PLAN: &str = "COLD-SPOOL-REPAIR-TRIM-PLAN-V1";
+const TRIM_RECEIPT: &str = "COLD-SPOOL-REPAIR-TRIM-RECEIPT-V1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
@@ -14,6 +16,38 @@ pub struct Receipt {
     pub source: ReadTicket,
     pub destination: ReadTicket,
     pub tier: Tier,
+}
+
+/// The durable record of a manual tail cleanup. `offset` is the truncation point, which is the
+/// committed watermark; `bytes` and `digest` describe exactly the bytes removed above it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrimReceipt {
+    pub operation: Id,
+    pub volume: Id,
+    pub offset: u64,
+    pub bytes: u64,
+    pub digest: Digest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TrimPlan {
+    pub(super) operation: Id,
+    pub(super) volume: Id,
+    pub(super) offset: u64,
+    pub(super) bytes: u64,
+    pub(super) digest: Digest,
+}
+
+impl TrimPlan {
+    pub(super) fn receipt(&self) -> TrimReceipt {
+        TrimReceipt {
+            operation: self.operation.clone(),
+            volume: self.volume.clone(),
+            offset: self.offset,
+            bytes: self.bytes,
+            digest: self.digest,
+        }
+    }
 }
 
 pub(super) struct Plan {
@@ -92,6 +126,66 @@ fn optional_rows(path: &Path, header: &str) -> Result<Option<Vec<String>>> {
         Err(error) if error.is_missing_file() => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+pub(super) fn save_trim_plan(path: &Path, item: &TrimPlan) -> Result<()> {
+    wire::store(
+        path,
+        TRIM_PLAN,
+        &format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            item.operation, item.volume, item.offset, item.bytes, item.digest
+        ),
+    )
+}
+
+pub(super) fn load_trim_plan(path: &Path) -> Result<Option<TrimPlan>> {
+    let Some(rows) = optional_rows(path, TRIM_PLAN)? else {
+        return Ok(None);
+    };
+    let [row] = rows.as_slice() else {
+        return Err(Error::Corrupt(
+            "trim plan must contain one identity row".into(),
+        ));
+    };
+    let [operation, volume, offset, bytes, digest] = wire::fields(row)?;
+    Ok(Some(TrimPlan {
+        operation: wire::parsed(operation, "trim operation")?,
+        volume: wire::parsed(volume, "trim volume")?,
+        offset: wire::number(offset, "trim offset")?,
+        bytes: wire::number(bytes, "trim bytes")?,
+        digest: wire::parsed(digest, "trim digest")?,
+    }))
+}
+
+pub(super) fn save_trim_receipt(path: &Path, item: &TrimReceipt) -> Result<()> {
+    wire::store(
+        path,
+        TRIM_RECEIPT,
+        &format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            item.operation, item.volume, item.offset, item.bytes, item.digest
+        ),
+    )
+}
+
+pub(super) fn load_trim_receipt(path: &Path) -> Result<Option<TrimReceipt>> {
+    let Some(rows) = optional_rows(path, TRIM_RECEIPT)? else {
+        return Ok(None);
+    };
+    let [row] = rows.as_slice() else {
+        return Err(Error::Corrupt(
+            "trim receipt must contain one identity row".into(),
+        ));
+    };
+    let [operation, volume, offset, bytes, digest] = wire::fields(row)?;
+    Ok(Some(TrimReceipt {
+        operation: wire::parsed(operation, "trim operation")?,
+        volume: wire::parsed(volume, "trim volume")?,
+        offset: wire::number(offset, "trim offset")?,
+        bytes: wire::number(bytes, "trim bytes")?,
+        digest: wire::parsed(digest, "trim digest")?,
+    }))
 }
 
 fn write_ticket(body: &mut String, ticket: &ReadTicket) {

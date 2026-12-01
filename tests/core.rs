@@ -205,10 +205,25 @@ fn failed_append_and_seal_expose_separate_watermarks_and_explicit_discard() {
     let state = spool.inspect_volume(&volume).unwrap();
     assert_eq!(state.info.watermark.data_end, original);
     assert_eq!(state.tail.complete_frames, 1);
+    assert_eq!(state.tail.frames.len(), 1);
     assert!(state.tail.bytes > 4);
     assert!(spool.archive_receipt(&volume, &id("tail")).is_err());
-    assert_eq!(spool.trim_volume(&volume).unwrap(), state.tail.bytes);
-    assert_eq!(spool.trim_volume(&volume).unwrap(), 0);
+    let first = spool.trim_volume(&id("trim"), &volume, normal()).unwrap();
+    assert_eq!(first.volume, volume);
+    assert_eq!(first.offset, original);
+    assert_eq!(first.bytes, state.tail.bytes);
+    assert_ne!(first.digest, Digest::of(&[]));
+    assert_eq!(
+        spool.trim_volume(&id("trim"), &volume, normal()).unwrap(),
+        first,
+        "a retry with the same operation returns the first receipt"
+    );
+    assert_eq!(spool.trim_receipt(&id("trim")).unwrap(), first);
+    assert_eq!(spool.media().info(&volume).unwrap().extra_bytes(), 0);
+    // A fresh identifier on an already-clean volume records an empty removal.
+    let empty = spool.trim_volume(&id("clean"), &volume, normal()).unwrap();
+    assert_eq!((empty.offset, empty.bytes), (original, 0));
+    assert_eq!(empty.digest, Digest::of(&[]));
     assert!(matches!(
         spool.seal_archive(&volume, fault(Stop::SealFooter)),
         Err(Error::Interrupted(Stop::SealFooter))
@@ -221,7 +236,9 @@ fn failed_append_and_seal_expose_separate_watermarks_and_explicit_discard() {
             .first_unclassified_offset,
         Some(original)
     );
-    spool.trim_volume(&volume).unwrap();
+    spool
+        .trim_volume(&id("seal-tail"), &volume, normal())
+        .unwrap();
     assert!(matches!(
         spool.seal_archive(&volume, fault(Stop::SealWatermark)),
         Err(Error::Interrupted(Stop::SealWatermark))
@@ -246,6 +263,103 @@ fn failed_append_and_seal_expose_separate_watermarks_and_explicit_discard() {
         0
     );
     assert!(spool.catalog().unwrap().latest(&id("b")).is_err());
+}
+
+#[test]
+fn tail_inspection_separates_verified_frames_from_the_first_unconfirmable_byte() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(&spool, &volume, "confirmed", &[input("a", b"one")]);
+    let watermark = spool.media().info(&volume).unwrap().watermark.data_end;
+    // Interrupt after the body is on media so a complete but uncommitted frame remains.
+    assert!(matches!(
+        spool.archive_batch(
+            &volume,
+            &id("tail"),
+            &[input("b", b"first-tail")],
+            fault(Stop::AppendBody)
+        ),
+        Err(Error::Interrupted(Stop::AppendBody))
+    ));
+    drop(spool);
+
+    let spool = root.reopen();
+    let path = spool.media().media_path(&volume);
+    let length = fs::metadata(&path).unwrap().len();
+    let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(length - 1)).unwrap();
+    file.write_all(b"!").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let state = spool.inspect_volume(&volume).unwrap();
+    assert_eq!(state.info.watermark.data_end, watermark);
+    assert_eq!(
+        state.unpublished_records, 1,
+        "only the committed frame counts"
+    );
+    assert_eq!(
+        state.tail.complete_frames, 0,
+        "the tail frame fails its digest"
+    );
+    assert_eq!(state.tail.first_unclassified_offset, Some(watermark));
+    assert!(state.tail.bytes > 0);
+    assert!(spool.catalog().unwrap().latest(&id("b")).is_err());
+    let trimmed = spool.trim_volume(&id("wipe"), &volume, normal()).unwrap();
+    assert_eq!(trimmed.offset, watermark);
+    assert_eq!(trimmed.bytes, state.tail.bytes);
+    assert_eq!(spool.inspect_volume(&volume).unwrap().tail.bytes, 0);
+
+    // A sealed volume refuses cleanup even though it shares the same code path.
+    spool.seal_archive(&volume, normal()).unwrap();
+    assert!(matches!(
+        spool.trim_volume(&id("sealed"), &volume, normal()),
+        Err(Error::Conflict(_))
+    ));
+    assert!(spool.trim_receipt(&id("sealed")).is_err());
+}
+
+#[test]
+fn trim_survives_a_crash_after_truncation_and_retries_return_the_first_receipt() {
+    let root = Root::new();
+    let spool = root.init();
+    let volume = writer(&spool, "first", None);
+    append(&spool, &volume, "confirmed", &[input("a", b"one")]);
+    // Leave a complete uncommitted frame past the watermark.
+    assert!(matches!(
+        spool.archive_batch(
+            &volume,
+            &id("tail"),
+            &[input("b", b"tail-bytes")],
+            fault(Stop::AppendBody)
+        ),
+        Err(Error::Interrupted(Stop::AppendBody))
+    ));
+    let state = spool.inspect_volume(&volume).unwrap();
+    assert_eq!(state.tail.complete_frames, 1);
+    assert_eq!(state.tail.first_unclassified_offset, None);
+    // Truncate but stop before the receipt is written.
+    assert!(matches!(
+        spool.trim_volume(&id("job"), &volume, fault(Stop::TrimTruncate)),
+        Err(Error::Interrupted(Stop::TrimTruncate))
+    ));
+    assert_eq!(spool.media().info(&volume).unwrap().extra_bytes(), 0);
+    assert!(spool.trim_receipt(&id("job")).is_err());
+    drop(spool);
+
+    let spool = root.reopen();
+    assert_eq!(spool.inventory().unwrap().pending_trims, [id("job")]);
+    let resumed = spool.trim_volume(&id("job"), &volume, normal()).unwrap();
+    assert_eq!(resumed.offset, state.info.watermark.data_end);
+    assert_eq!(resumed.bytes, state.tail.bytes);
+    assert_ne!(resumed.digest, Digest::of(&[]));
+    assert_eq!(
+        spool.trim_volume(&id("job"), &volume, normal()).unwrap(),
+        resumed,
+        "retrying the interrupted trim returns the first receipt"
+    );
+    assert_eq!(spool.inventory().unwrap().pending_trims, Vec::<Id>::new());
 }
 
 #[test]

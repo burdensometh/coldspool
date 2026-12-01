@@ -2,7 +2,7 @@ use coldspool::{
     Result, Spool,
     catalog::Entry,
     ingest::SealReceipt,
-    repair::{Inspection, Receipt, RetirePlan},
+    repair::{Inspection, Receipt, RetirePlan, TrimReceipt},
     retrieve::{Request, State},
     staging::Delivered,
     volume::{Record, Trace, VolumeInfo},
@@ -26,8 +26,12 @@ pub(super) fn volume(info: &VolumeInfo) -> Result<()> {
 pub(super) fn inspection(report: &Inspection) -> Result<()> {
     volume(&report.info)?;
     println!(
-        "inspect\t{}\treadable={}\tunpublished={}\tretired={}\ttail_bytes={}\ttail_frames={}\tunknown_at={}",
+        "inspect\t{}\tstate={}\tcommitted_records={}\tcommitted_data_end={}\tcommitted_end={}\treadable={}\tunpublished={}\tretired={}\ttail_bytes={}\ttail_frames={}\tunknown_at={}",
         report.info.id,
+        report.info.state(),
+        report.info.watermark.records,
+        report.info.watermark.data_end,
+        report.info.watermark.committed_end(),
         report.readable_records,
         report.unpublished_records,
         report.retired,
@@ -38,7 +42,17 @@ pub(super) fn inspection(report: &Inspection) -> Result<()> {
             .first_unclassified_offset
             .map_or_else(|| "-".to_owned(), |offset| offset.to_string()),
     );
+    for frame in &report.tail.frames {
+        println!("tail-frame\t{}\t{}", report.info.id, frame);
+    }
     Ok(())
+}
+
+pub(super) fn trim_receipt(item: &TrimReceipt) {
+    println!(
+        "trim\t{}\t{}\toffset={}\tbytes={}\tdigest={}",
+        item.operation, item.volume, item.offset, item.bytes, item.digest,
+    );
 }
 
 pub(super) fn record(record: &Record) {

@@ -6,7 +6,7 @@ mod trace;
 pub use drive::{Drive, ReadTicket};
 pub use format::{Layout, Location, Record, RecordKind, Watermark};
 pub(crate) use media::NewRecord;
-pub use media::{Media, TailSummary, VolumeInfo, VolumeState, WriteStats};
+pub use media::{Media, TailFrame, TailSummary, VolumeInfo, VolumeState, WriteStats};
 pub use trace::{Event, Metrics, Trace};
 
 use crate::{Error, Result};

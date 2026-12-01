@@ -39,7 +39,8 @@ Usage: coldspool [--root DIRECTORY] [--stop POINT] COMMAND
   repair inventory
   repair audit
   repair verify VOLUME [--trace]
-  repair trim VOLUME
+  repair trim VOLUME [--operation OPERATION]
+  repair trim-receipt OPERATION
   repair rearchive OPERATION KEY GENERATION DESTINATION_VOLUME
   repair receipt OPERATION
   repair retire-plan VOLUME
@@ -391,6 +392,9 @@ fn repair(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
             for operation in inventory.pending_repairs {
                 println!("unfinished-repair\t{operation}");
             }
+            for operation in inventory.pending_trims {
+                println!("unfinished-trim\t{operation}");
+            }
             for issue in &inventory.issues {
                 println!("issue\t{issue}");
             }
@@ -417,9 +421,17 @@ fn repair(spool: &Spool, mut args: Arguments, fault: Fault) -> Result<i32> {
             }
         }
         "trim" => {
+            let operation = args.option("--operation")?;
             let id = args.parse("volume id")?;
             args.finish()?;
-            println!("trimmed\t{id}\tbytes={}", spool.trim_volume(&id)?);
+            let operation = operation.unwrap_or_else(|| format!("trim-{id}"));
+            let operation: Id = operation.parse()?;
+            output::trim_receipt(&spool.trim_volume(&operation, &id, fault)?);
+        }
+        "trim-receipt" => {
+            let operation = args.parse("trim operation")?;
+            args.finish()?;
+            output::trim_receipt(&spool.trim_receipt(&operation)?);
         }
         "rearchive" => {
             let operation = args.parse("repair operation")?;

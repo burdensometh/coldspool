@@ -332,19 +332,120 @@ impl Media {
         ))
     }
 
-    pub(crate) fn trim_uncommitted(&self, id: &Id) -> Result<u64> {
-        let mut opened = self.open_validated(id, true)?;
+    /// Describe the bytes past the committed watermark without parsing them: the truncation
+    /// point, the byte count and a digest over the exact bytes. Parsing is deliberately avoided
+    /// so that damaged tails remain describable and removable.
+    pub(crate) fn uncommitted_image(&self, id: &Id) -> Result<(u64, u64, Digest)> {
+        let mut opened = self.open_validated(id, false)?;
         if opened.info.state() == VolumeState::Sealed {
             return Err(Error::Conflict(format!(
                 "sealed volume {id} cannot be trimmed"
             )));
         }
-        opened.scan(None)?;
+        let offset = opened.info.watermark.data_end;
+        let bytes = opened.info.physical_end - offset;
+        if bytes == 0 {
+            return Ok((offset, 0, Digest::of(&[])));
+        }
+        seek(&mut opened.file, &opened.path, offset)?;
+        let (digest, count) = Digest::read((&mut opened.file).take(bytes))
+            .map_err(|error| Error::io("hash uncommitted tail", &opened.path, error))?;
+        if count != bytes {
+            return Err(Error::Corrupt(format!(
+                "uncommitted tail of {id} shortened while reading"
+            )));
+        }
+        Ok((offset, bytes, digest))
+    }
+
+    /// Hash the exact bytes in `offset..offset + bytes`, requiring them to still exist.
+    pub(crate) fn image_digest(&self, id: &Id, offset: u64, bytes: u64) -> Result<Digest> {
+        let mut opened = self.open_validated(id, false)?;
+        if opened.info.state() == VolumeState::Sealed {
+            return Err(Error::Conflict(format!(
+                "sealed volume {id} cannot be trimmed"
+            )));
+        }
+        if opened.info.watermark.data_end != offset || opened.info.physical_end != offset + bytes {
+            return Err(Error::Corrupt(format!(
+                "volume {id} tail no longer spans {offset}..{}",
+                offset + bytes
+            )));
+        }
+        if bytes == 0 {
+            return Ok(Digest::of(&[]));
+        }
+        seek(&mut opened.file, &opened.path, offset)?;
+        let (digest, count) = Digest::read((&mut opened.file).take(bytes))
+            .map_err(|error| Error::io("hash uncommitted tail", &opened.path, error))?;
+        if count != bytes {
+            return Err(Error::Corrupt(format!(
+                "uncommitted tail of {id} shortened while reading"
+            )));
+        }
+        Ok(digest)
+    }
+
+    /// Confirm that the uncommitted region still matches a previously captured image. Returns
+    /// true when the bytes have already been removed, so a retried truncation can finish from
+    /// its stored plan without re-reading them.
+    pub(crate) fn confirm_uncommitted(
+        &self,
+        id: &Id,
+        offset: u64,
+        bytes: u64,
+        removed: Digest,
+    ) -> Result<bool> {
+        let opened = self.open_validated(id, true)?;
+        if opened.info.state() == VolumeState::Sealed {
+            return Err(Error::Conflict(format!(
+                "sealed volume {id} cannot be trimmed"
+            )));
+        }
+        if opened.info.watermark.data_end != offset {
+            return Err(Error::Corrupt(format!(
+                "volume {id} watermark moved from {offset} to {}",
+                opened.info.watermark.data_end
+            )));
+        }
+        if opened.info.physical_end == offset {
+            return Ok(true);
+        }
+        if opened.info.physical_end != offset + bytes {
+            return Err(Error::Corrupt(format!(
+                "volume {id} tail moved from {bytes} to {} bytes",
+                opened.info.physical_end - offset
+            )));
+        }
+        let digest = self.image_digest(id, offset, bytes)?;
+        if digest != removed {
+            return Err(Error::Corrupt(format!(
+                "volume {id} uncommitted bytes changed since capture"
+            )));
+        }
+        Ok(false)
+    }
+
+    /// Discard bytes past `offset`, which must equal the committed watermark. The committed
+    /// region below the watermark is not touched.
+    pub(crate) fn truncate_uncommitted(&self, id: &Id, offset: u64) -> Result<u64> {
+        let opened = self.open_validated(id, true)?;
+        if opened.info.state() == VolumeState::Sealed {
+            return Err(Error::Conflict(format!(
+                "sealed volume {id} cannot be trimmed"
+            )));
+        }
+        if opened.info.watermark.data_end != offset {
+            return Err(Error::Corrupt(format!(
+                "volume {id} watermark moved from {offset} to {}",
+                opened.info.watermark.data_end
+            )));
+        }
         let extra = opened.info.extra_bytes();
         if extra != 0 {
             opened
                 .file
-                .set_len(opened.info.watermark.data_end)
+                .set_len(offset)
                 .map_err(|error| Error::io("trim uncommitted tail", &opened.path, error))?;
             fs::sync_file(&opened.file, &opened.path)?;
         }
@@ -363,19 +464,30 @@ impl Media {
             ..TailSummary::default()
         };
         let mut offset = start;
+        let mut stop = end;
         while offset < end {
             seek(&mut volume.file, &volume.path, offset)?;
             match read_record(&mut volume.file, &volume.path, id, offset, end) {
                 Ok((record, _)) => {
-                    tail.complete_frames += 1;
-                    offset = record.location.end;
+                    let payload = volume.payload(&record)?;
+                    if Digest::of(&payload) == record.digest {
+                        tail.complete_frames += 1;
+                        tail.frames.push(TailFrame::new(&record));
+                        offset = record.location.end;
+                    } else {
+                        stop = offset;
+                        break;
+                    }
                 }
                 Err(Error::Corrupt(_)) => {
-                    tail.first_unclassified_offset = Some(offset);
+                    stop = offset;
                     break;
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if offset < end {
+            tail.first_unclassified_offset = Some(stop);
         }
         Ok(tail)
     }
@@ -415,10 +527,47 @@ impl Media {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailFrame {
+    pub asset: Asset,
+    pub kind: RecordKind,
+    pub location: Location,
+    pub length: u64,
+    pub digest: Digest,
+}
+
+impl TailFrame {
+    fn new(record: &Record) -> Self {
+        Self {
+            asset: record.asset.clone(),
+            kind: record.kind,
+            location: record.location.clone(),
+            length: record.length,
+            digest: record.digest,
+        }
+    }
+}
+
+impl std::fmt::Display for TailFrame {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}\t{}\t{}\t{}\t{}",
+            self.location, self.asset, self.kind, self.length, self.digest
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TailSummary {
     pub bytes: u64,
+    /// Frames past the watermark that are structurally complete and whose payload digest
+    /// matches the digest recorded in the frame header. None of them are archived.
     pub complete_frames: u64,
+    /// Every complete, digest-verified frame in physical order.
+    pub frames: Vec<TailFrame>,
+    /// Offset of the first byte that cannot be confirmed as a complete, digest-verified
+    /// frame. Everything from here to the physical end is unclassified.
     pub first_unclassified_offset: Option<u64>,
 }
 
