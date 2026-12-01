@@ -38,6 +38,16 @@ run retrieve deliver delta-job
 for item in atlas-v1 atlas-v2 polar delta; do
     cmp "$work/in/$item" "$root/delivered/$item.bin"
 done
+# Two more requests for an object already staged share its verified file: no
+# further media reads are needed and each still gets its own destination.
+run retrieve enqueue share-a delta share-a
+run retrieve enqueue share-b delta share-b
+run retrieve run --trace | tee "$work/out/share.log"
+grep -q 'mounts=0.*payload_bytes=0' "$work/out/share.log"
+run retrieve deliver share-a
+run retrieve deliver share-b
+cmp "$work/in/delta" "$root/delivered/share-a.bin"
+cmp "$work/in/delta" "$root/delivered/share-b.bin"
 run retrieve reclaim old-atlas
 run retrieve audit old-atlas
 run repair verify CART-A --trace

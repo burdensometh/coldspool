@@ -142,13 +142,21 @@ impl Spool {
     }
 
     pub fn stage_pending(&self, limit: usize, fault: Fault) -> Result<Batch> {
+        let now = self.now()?;
+        self.stage_pending_at(limit, now, fault)
+    }
+
+    /// Stage pending requests as of `now` (Unix seconds). Sharing decisions use
+    /// this clock, so a staged blob past its expiry is refreshed from media
+    /// while existing holders keep their claims.
+    pub fn stage_pending_at(&self, limit: usize, now: u64, fault: Fault) -> Result<Batch> {
         let work = self.pending_order(limit)?;
         let mut queue = self.load_queue()?;
         let mut drive = Drive::new(self.config().drive.clone());
         let mut batch = Batch::default();
         for item in work {
             let current = queue.get_mut(&item.id)?;
-            let staged = self.stage_one(&item, &mut drive, fault);
+            let staged = self.stage_one(&item, &mut drive, now, fault);
             current.state = match staged {
                 Ok(()) => State::Staged,
                 Err(error @ Error::Interrupted(_)) => return Err(error),
@@ -168,16 +176,16 @@ impl Spool {
         Ok(batch)
     }
 
-    fn stage_one(&self, item: &Request, drive: &mut Drive, fault: Fault) -> Result<()> {
-        if self
-            .staged(&item.id, &item.destination, &item.ticket)?
-            .is_some()
-        {
+    fn stage_one(&self, item: &Request, drive: &mut Drive, now: u64, fault: Fault) -> Result<()> {
+        if self.staged(&item.id, &item.ticket)?.is_some() {
+            return Ok(());
+        }
+        if self.adopt_staged(&item.id, &item.ticket, now, fault)? {
             return Ok(());
         }
         drive.mount(&self.media(), &item.ticket.location.volume)?;
         let bytes = drive.read(&item.ticket)?;
-        self.stage_bytes(&item.id, &item.destination, &item.ticket, &bytes, fault)?;
+        self.stage_bytes(&item.id, &item.ticket, &bytes, now, fault)?;
         Ok(())
     }
 
@@ -234,6 +242,7 @@ impl Spool {
         item.state = State::Cancelled;
         let result = item.clone();
         self.save_queue(&queue)?;
+        self.abandon_staged(&result.id, &result.destination)?;
         Ok(result)
     }
 
@@ -244,7 +253,7 @@ impl Spool {
                 "request {id} must be delivered or cancelled before reclaim"
             )));
         }
-        self.clear_staged(&item.id, &item.destination)
+        self.release_staged(&item.id, &item.destination)
     }
 
     fn load_queue(&self) -> Result<queue::Queue> {

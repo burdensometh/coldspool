@@ -6,6 +6,7 @@ use crate::{
 use std::{
     fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const HEADER: &str = "COLD-SPOOL-CONFIG-V1";
@@ -136,6 +137,14 @@ impl Spool {
 
     pub(crate) fn state(&self, path: &str) -> PathBuf {
         self.root.join(path)
+    }
+
+    /// Current Unix epoch seconds, or an error if the clock is before 1970.
+    pub(crate) fn now(&self) -> Result<u64> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .map_err(|_| Error::Invalid("system clock is before the Unix epoch".into()))
     }
 }
 

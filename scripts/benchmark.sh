@@ -50,12 +50,12 @@ measure() {
 measure same-volume-seeks 9
 grep -q 'mounts=1.*switches=0.*seeks=9.*payload_bytes=36864' "$work/out/same-volume-seeks.tsv"
 
-for n in 255 254 253 252; do
+for n in 232 233 234 235; do
     for volume in V3 V1 V2; do
         run retrieve enqueue "$volume-opt$n" "$volume-key$n" "$volume-output$n" >/dev/null
     done
 done
 measure grouped-volume-switches 12
 grep -q 'mounts=3.*switches=2.*seeks=3.*payload_bytes=49152' "$work/out/grouped-volume-switches.tsv"
-run retrieve deliver V3-opt255 > "$work/out/delivery.tsv"
-cmp "$payload" "$root/delivered/V3-output255.bin"
+run retrieve deliver V3-opt235 > "$work/out/delivery.tsv"
+cmp "$payload" "$root/delivered/V3-output235.bin"

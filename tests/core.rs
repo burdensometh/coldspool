@@ -506,3 +506,251 @@ fn competing_open_is_rejected_until_lock_holder_exits() {
     drop(spool);
     assert!(Spool::open(&root.0).is_ok());
 }
+
+fn ticket_for(spool: &Spool, key: &str) -> coldspool::volume::ReadTicket {
+    spool.catalog().unwrap().latest(&id(key)).unwrap().ticket()
+}
+
+#[test]
+fn same_generation_requests_share_one_verified_staged_file() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"shared payload")]);
+    let ticket = ticket_for(&spool, "a");
+    for (request, destination) in [("r1", "d1"), ("r2", "d2"), ("r3", "d3")] {
+        spool
+            .enqueue(&id(request), &id("a"), &id(destination), None)
+            .unwrap();
+    }
+    let batch = spool.stage_pending_at(3, 1_000, normal()).unwrap();
+    assert_eq!(batch.failed(), 0);
+    // Only the first request pays for a media mount; the rest adopt the blob.
+    assert_eq!(batch.trace.metrics().mounts, 1);
+
+    let blob = spool.staged_blob_path(&ticket);
+    assert!(blob.exists());
+    assert_eq!(fs::read(&blob).unwrap(), b"shared payload");
+    drop(spool);
+
+    // A reopen preserves the shared holds and one physical blob.
+    let spool = root.reopen();
+    assert!(blob.exists());
+    for request in ["r1", "r2", "r3"] {
+        assert_eq!(spool.request(&id(request)).unwrap().state, State::Staged);
+        spool.deliver(&id(request), normal()).unwrap();
+    }
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("d1"))).unwrap(),
+        b"shared payload"
+    );
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("d2"))).unwrap(),
+        b"shared payload"
+    );
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("d3"))).unwrap(),
+        b"shared payload"
+    );
+    assert!(spool.delivery_receipt(&id("r1")).is_ok());
+    assert!(spool.delivery_receipt(&id("r2")).is_ok());
+    assert!(spool.delivery_receipt(&id("r3")).is_ok());
+    // Bytes stay while any holder remains.
+    assert_eq!(spool.reclaim(&id("r1")).unwrap(), 0);
+    assert!(blob.exists());
+    assert_eq!(spool.reclaim(&id("r2")).unwrap(), 0);
+    assert!(blob.exists());
+    assert_eq!(spool.reclaim(&id("r3")).unwrap(), 14);
+    assert!(!blob.exists());
+}
+
+#[test]
+fn different_generations_or_digests_never_share_a_blob() {
+    let root = Root::new();
+    let spool = root.init();
+    let first = sealed(&spool, &[input("a", b"one")]);
+    // Pin the first generation before a newer one exists.
+    spool
+        .enqueue(&id("old"), &id("a"), &id("old"), None)
+        .unwrap();
+    let second = id("second");
+    spool.roll_volume(&first, &second, None, normal()).unwrap();
+    append(&spool, &second, "two", &[input("a", b"two")]);
+    spool.seal_archive(&second, normal()).unwrap();
+    // A request for the same key pins the newer generation.
+    spool
+        .enqueue(&id("new"), &id("a"), &id("new"), None)
+        .unwrap();
+    let batch = spool.stage_pending_at(2, 5_000, normal()).unwrap();
+    assert_eq!(batch.results[1].state, State::Staged);
+    let old_ticket = spool.request(&id("old")).unwrap().ticket;
+    let new_ticket = spool.request(&id("new")).unwrap().ticket;
+    assert_ne!(old_ticket.asset.generation, new_ticket.asset.generation);
+    let old_blob = spool.staged_blob_path(&old_ticket);
+    let new_blob = spool.staged_blob_path(&new_ticket);
+    assert_ne!(old_blob, new_blob);
+    assert_eq!(fs::read(&old_blob).unwrap(), b"one");
+    assert_eq!(fs::read(&new_blob).unwrap(), b"two");
+    // Reclaiming one never frees the other.
+    spool.deliver(&id("old"), normal()).unwrap();
+    spool.deliver(&id("new"), normal()).unwrap();
+    spool.reclaim(&id("old")).unwrap();
+    assert!(!old_blob.exists());
+    assert!(new_blob.exists());
+}
+
+#[test]
+fn resending_a_request_does_not_take_a_second_hold() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"payload")]);
+    spool.enqueue(&id("r"), &id("a"), &id("d"), None).unwrap();
+    spool.stage_pending_at(1, 100, normal()).unwrap();
+    // Re-stage the same request; the queue is already staged, so it is a no-op.
+    let again = spool.stage_pending_at(1, 200, normal()).unwrap();
+    assert_eq!(again.trace.metrics().mounts, 0);
+    spool.deliver(&id("r"), normal()).unwrap();
+    // Exactly one reclaim frees the blob; a second is a harmless no-op.
+    assert!(spool.reclaim(&id("r")).unwrap() > 0);
+    assert_eq!(spool.reclaim(&id("r")).unwrap(), 0);
+}
+
+#[test]
+fn holders_keep_delivering_past_expiry_and_new_requests_refresh() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"expiring")]);
+    let ticket = ticket_for(&spool, "a");
+    spool.enqueue(&id("r1"), &id("a"), &id("d1"), None).unwrap();
+    spool.stage_pending_at(1, 10, normal()).unwrap();
+    let blob = spool.staged_blob_path(&ticket);
+    // Move well past the staging TTL.
+    let later = 10 + coldspool::staging::STAGE_TTL_SECS + 1;
+
+    // A new request past expiry does not inherit the old blob; it re-reads media
+    // and replaces the bytes, but the earlier holder still delivers.
+    spool.enqueue(&id("r2"), &id("a"), &id("d2"), None).unwrap();
+    let batch = spool.stage_pending_at(1, later, normal()).unwrap();
+    assert_eq!(batch.results[0].state, State::Staged);
+    assert_eq!(batch.trace.metrics().mounts, 1);
+    assert!(blob.exists());
+    assert_eq!(fs::read(&blob).unwrap(), b"expiring");
+
+    spool.deliver(&id("r1"), normal()).unwrap();
+    spool.deliver(&id("r2"), normal()).unwrap();
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("d1"))).unwrap(),
+        b"expiring"
+    );
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("d2"))).unwrap(),
+        b"expiring"
+    );
+}
+
+#[test]
+fn cancel_releases_only_its_own_hold_and_the_last_one_frees_bytes() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"cancel me")]);
+    let ticket = ticket_for(&spool, "a");
+    spool
+        .enqueue(&id("keep"), &id("a"), &id("keep"), None)
+        .unwrap();
+    spool
+        .enqueue(&id("drop"), &id("a"), &id("drop"), None)
+        .unwrap();
+    spool.stage_pending_at(2, 1, normal()).unwrap();
+    let blob = spool.staged_blob_path(&ticket);
+    assert!(blob.exists());
+
+    spool.cancel(&id("drop")).unwrap();
+    assert!(blob.exists(), "remaining holder keeps the blob");
+    assert!(!spool.request(&id("keep")).unwrap().state.is_terminal());
+
+    // The surviving request still delivers from the shared blob.
+    spool.deliver(&id("keep"), normal()).unwrap();
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("keep"))).unwrap(),
+        b"cancel me"
+    );
+    assert_eq!(spool.reclaim(&id("keep")).unwrap(), 9);
+    assert!(!blob.exists());
+    // Cancelled request reclaim is a no-op and never removes another's hold.
+    assert_eq!(spool.reclaim(&id("drop")).unwrap(), 0);
+}
+
+#[test]
+fn shared_holds_survive_reopen_and_reclaim_after_reopen() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"durable")]);
+    let ticket = ticket_for(&spool, "a");
+    spool.enqueue(&id("r1"), &id("a"), &id("d1"), None).unwrap();
+    spool.enqueue(&id("r2"), &id("a"), &id("d2"), None).unwrap();
+    spool.stage_pending_at(2, 1, normal()).unwrap();
+    let blob = spool.staged_blob_path(&ticket);
+    drop(spool);
+
+    let spool = root.reopen();
+    assert!(blob.exists());
+    // Delivering one after reopen leaves the other's hold intact.
+    spool.deliver(&id("r1"), normal()).unwrap();
+    spool.reclaim(&id("r1")).unwrap();
+    assert!(blob.exists());
+    spool.deliver(&id("r2"), normal()).unwrap();
+    assert!(spool.reclaim(&id("r2")).unwrap() > 0);
+    assert!(!blob.exists());
+}
+
+#[test]
+fn interrupted_shared_staging_is_completed_by_a_later_holder() {
+    let root = Root::new();
+    let spool = root.init();
+    sealed(&spool, &[input("a", b"idempotent")]);
+    let ticket = ticket_for(&spool, "a");
+    // Stop after the blob bytes are written but before the blob metadata and the
+    // request's hold exist, leaving an untracked shared body.
+    spool.enqueue(&id("r1"), &id("a"), &id("d1"), None).unwrap();
+    assert!(matches!(
+        spool.stage_pending_at(1, 10, fault(Stop::StageBody)),
+        Err(Error::Interrupted(Stop::StageBody))
+    ));
+    assert_eq!(spool.request(&id("r1")).unwrap().state, State::Pending);
+    let blob = spool.staged_blob_path(&ticket);
+    assert!(blob.exists(), "blob body precedes its receipt");
+    drop(spool);
+
+    let spool = root.reopen();
+    // The audit sees only a recoverable untracked stage, not inconsistent state.
+    let audit = spool.audit_archive().unwrap();
+    assert_eq!(audit.inconsistent(), 0);
+    assert!(
+        audit
+            .findings
+            .iter()
+            .any(|finding| finding.kind == coldspool::repair::FindingKind::UntrackedStage)
+    );
+
+    // A second request on the same content writes the blob metadata and its own
+    // hold; the interrupted first request then adopts the finished blob with no
+    // additional media read.
+    spool.enqueue(&id("r2"), &id("a"), &id("d2"), None).unwrap();
+    let second = spool.stage_pending_at(1, 20, normal()).unwrap();
+    assert_eq!(second.results[0].state, State::Staged);
+    let resumed = spool.stage_pending_at(1, 21, normal()).unwrap();
+    assert_eq!(resumed.trace.metrics().mounts, 0);
+    assert_eq!(resumed.results[0].state, State::Staged);
+
+    spool.deliver(&id("r1"), normal()).unwrap();
+    spool.deliver(&id("r2"), normal()).unwrap();
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("d1"))).unwrap(),
+        b"idempotent"
+    );
+    assert_eq!(
+        fs::read(spool.delivery_path(&id("d2"))).unwrap(),
+        b"idempotent"
+    );
+    // The archive audits cleanly once the shared holds are settled.
+    assert_eq!(spool.audit_archive().unwrap().inconsistent(), 0);
+}
